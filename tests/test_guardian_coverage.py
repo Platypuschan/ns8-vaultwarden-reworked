@@ -103,7 +103,7 @@ class GuardianCoverageTests(unittest.TestCase):
         self.assertEqual(status['idp_adapter_state'], 'disabled')
         self.assertNotIn('secret-', output.getvalue())
         self.assertEqual(calls, [{'agent_id': 'module/idp1', 'action': 'get-guardian-status',
-                                 'data': {}, 'extra': {'isNotificationHidden': True}}])
+                                 'data': None, 'extra': {'isNotificationHidden': True}}])
         self.assertTrue(os.access(action, os.X_OK))
         self.assertTrue((action.parent / 'validate-input.json').is_file())
         self.assertTrue((action.parent / 'validate-output.json').is_file())

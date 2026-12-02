@@ -20,7 +20,7 @@ except (OSError, ValueError):
 
 def query_idp(identity):
     response = agent.tasks.run(agent_id='module/' + identity, action='get-guardian-status',
-                               data={}, extra={'isNotificationHidden': True})
+                               data=None, extra={'isNotificationHidden': True})
     if not isinstance(response, dict) or response.get('exit_code') != 0:
         raise RuntimeError('IdP status unavailable')
     output = response.get('output')
