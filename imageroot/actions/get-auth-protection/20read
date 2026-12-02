@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Read configuration/registration status only; never perform a login or provision a source."""
+import json
+from pathlib import Path
+import sys
+
+import agent
+import agent.tasks
+from vaultwarden_guardian import protection_status
+
+try:
+    config = json.loads(Path('settings.json').read_text())
+except (OSError, ValueError):
+    config = None
+try:
+    environment = agent.read_envfile('vaultwarden.env')
+except (OSError, ValueError):
+    environment = {}
+
+
+def query_idp(identity):
+    response = agent.tasks.run(agent_id='module/' + identity, action='get-guardian-status',
+                               data={}, extra={'isNotificationHidden': True})
+    if not isinstance(response, dict) or response.get('exit_code') != 0:
+        raise RuntimeError('IdP status unavailable')
+    output = response.get('output')
+    return json.loads(output) if isinstance(output, str) else output
+
+
+json.dump(protection_status(config, environment, query_idp), sys.stdout)

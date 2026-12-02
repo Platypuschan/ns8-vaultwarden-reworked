@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "configured",
+    "authentication_source",
+    "idp_module",
+    "idp_adapter_state",
+    "local_event_producer",
+    "coverage_verified",
+    "warning_codes"
+  ],
+  "properties": {
+    "configured": {
+      "type": "boolean"
+    },
+    "authentication_source": {
+      "enum": [
+        "idp",
+        "unknown"
+      ]
+    },
+    "idp_module": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z][a-z0-9-]*[0-9]+$"
+    },
+    "idp_adapter_state": {
+      "enum": [
+        "enabled",
+        "disabled",
+        "unknown"
+      ]
+    },
+    "local_event_producer": {
+      "const": false
+    },
+    "coverage_verified": {
+      "const": false
+    },
+    "warning_codes": {
+      "type": "array",
+      "maxItems": 1,
+      "items": {
+        "enum": [
+          "unconfigured",
+          "sso_only_not_confirmed",
+          "idp_adapter_unavailable"
+        ]
+      }
+    }
+  }
+}
