@@ -226,6 +226,8 @@ Pasta gateway regression with trusted test certificate
     SSHLibrary.Put File    ${CURDIR}/../network/run.py    ${fixture}/tests/network/run.py
     SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_network.py    ${fixture}/imageroot/pypkg/vaultwarden_network.py
     SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_config.py    ${fixture}/imageroot/pypkg/vaultwarden_config.py
+    SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_admin.py    ${fixture}/imageroot/pypkg/vaultwarden_admin.py
+    SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_credentials.py    ${fixture}/imageroot/pypkg/vaultwarden_credentials.py
     ${out}    ${err}    ${rc} =    Execute Command    runagent -m ${APP} sh -c 'VW_RUNTIME_IMAGE="$VAULTWARDEN_REWORKED_SERVER_IMAGE" python3 ${fixture}/tests/network/run.py'    return_rc=True    return_stdout=True    return_stderr=True
     Should Be Equal As Integers    ${rc}    0    ${out}\n${err}
 
