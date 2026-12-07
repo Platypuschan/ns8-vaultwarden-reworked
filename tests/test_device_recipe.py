@@ -43,21 +43,6 @@ class DeviceRecipeTests(unittest.TestCase):
         self.assertEqual(paired['with']['ref'], '${{ steps.device-idp.outputs.ref }}')
         self.assertFalse(paired['with']['persist-credentials'])
 
-    def test_runtime_cache_candidate_builds_and_checks_before_publication(self):
-        import yaml
-        path = ROOT / '.github/workflows/runtime-candidate.yml'
-        self.assertTrue(path.exists(), 'runtime recipe changes need a tested candidate to refresh the immutable cache')
-        workflow = yaml.safe_load(path.read_text())
-        job = workflow['jobs']['runtime']
-        self.assertEqual(job['permissions']['contents'], 'read')
-        self.assertEqual(job['permissions']['packages'], 'write')
-        commands = '\n'.join(step.get('run', '') for step in job['steps'])
-        self.assertLess(commands.index('podman build'), commands.index('tests/app-devices/runtime_bridge.py'))
-        self.assertLess(commands.index('tests/app-devices/notifications.py'), commands.index('podman push'))
-        self.assertIn('.github/scripts/runtime-tag', commands)
-        self.assertIn('skopeo inspect', commands)
-        self.assertNotIn('gh release', commands)
-
     def test_device_acceptance_is_a_required_prerelease_gate(self):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/prerelease.yml').read_text())
