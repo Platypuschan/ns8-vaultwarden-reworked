@@ -58,6 +58,22 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.env['SSO_AUTH_ONLY_NOT_SESSION'], 'true')
         self.assertEqual(self.env['ALLOWED_IFRAME_ANCESTORS'],'https://node1.example.test https://node2.example.test')
 
+    def test_scoped_device_credential_is_derived_not_an_admin_or_oidc_secret(self):
+        import hashlib
+        import hmac
+        _, tasks = self.run_prepare(['ad.test'])
+        expected = hmac.new(b'test-only', b'ns8-app-devices-v1', hashlib.sha256).hexdigest()
+        self.assertEqual(self.env.get('NS8_DEVICE_API_SECRET'), expected)
+        self.assertNotEqual(self.env['NS8_DEVICE_API_SECRET'], self.env['SSO_CLIENT_SECRET'])
+        self.assertNotEqual(self.env['NS8_DEVICE_API_SECRET'], self.env['ADMIN_TOKEN'])
+
+    def test_device_endpoint_is_registered_without_transmitting_scoped_credential(self):
+        _, tasks = self.run_prepare(['ad.test'])
+        request = tasks.run.call_args.kwargs['data']
+        self.assertEqual(request.get('app_devices_url'), 'https://vault.test/identity/ns8/devices')
+        self.assertNotIn('secret', request)
+        self.assertNotIn('NS8_DEVICE_API_SECRET', json.dumps(request))
+
     def test_new_binding_is_established_before_registration(self):
         agent,tasks=self.run_prepare([])
         agent.bind_user_domains.assert_called_once_with(['ad.test'],check=True)

@@ -136,11 +136,11 @@ Upgrade configured installation to released rc.7 before regression check
 Upgrade configured rc.7 to persistent device sessions
     ${was_hashed} =    Execute Command    runagent -m ${APP} grep -q '^ADMIN_TOKEN=.argon2id.' vaultwarden.env    return_rc=True    return_stdout=False
     ${worker_before} =    Execute Command    runagent -m ${APP} sh -c "grep '^ADMIN_TOKEN=' vaultwarden.env | sha256sum"
-    ${env_before} =    Execute Command    runagent -m ${APP} sh -c "grep -v -E '^(NS8_MANAGED_CONFIG|ADMIN_RATELIMIT_MAX_BURST|ALLOWED_IFRAME_ANCESTORS|ADMIN_TOKEN|NS8_ADMIN_SESSION_SECONDS|SSO_AUTH_ONLY_NOT_SESSION)=' vaultwarden.env | sha256sum"
+    ${env_before} =    Execute Command    runagent -m ${APP} sh -c "grep -v -E '^(NS8_MANAGED_CONFIG|ADMIN_RATELIMIT_MAX_BURST|ALLOWED_IFRAME_ANCESTORS|ADMIN_TOKEN|NS8_ADMIN_SESSION_SECONDS|SSO_AUTH_ONLY_NOT_SESSION|NS8_DEVICE_API_SECRET)=' vaultwarden.env | sha256sum"
     ${key_before} =    Execute Command    runagent -m ${APP} podman exec vaultwarden-app sha256sum /data/rsa_key.pem
     Run task    cluster/update-module    {"module_url":"${IMAGE_URL}","instances":["${APP}"]}    decode_json=${FALSE}
     Wait Until Keyword Succeeds    120s    3s    App is healthy
-    ${env_after} =    Execute Command    runagent -m ${APP} sh -c "grep -v -E '^(NS8_MANAGED_CONFIG|ADMIN_RATELIMIT_MAX_BURST|ALLOWED_IFRAME_ANCESTORS|ADMIN_TOKEN|NS8_ADMIN_SESSION_SECONDS|SSO_AUTH_ONLY_NOT_SESSION)=' vaultwarden.env | sha256sum"
+    ${env_after} =    Execute Command    runagent -m ${APP} sh -c "grep -v -E '^(NS8_MANAGED_CONFIG|ADMIN_RATELIMIT_MAX_BURST|ALLOWED_IFRAME_ANCESTORS|ADMIN_TOKEN|NS8_ADMIN_SESSION_SECONDS|SSO_AUTH_ONLY_NOT_SESSION|NS8_DEVICE_API_SECRET)=' vaultwarden.env | sha256sum"
     ${key_after} =    Execute Command    runagent -m ${APP} podman exec vaultwarden-app sha256sum /data/rsa_key.pem
     ${worker_after} =    Execute Command    runagent -m ${APP} sh -c "grep '^ADMIN_TOKEN=' vaultwarden.env | sha256sum"
     IF    ${was_hashed} == 0
@@ -154,6 +154,9 @@ Upgrade configured rc.7 to persistent device sessions
     Should Be True    ${required['policy_consumer_bound']}
     Should Be Equal    ${env_before.strip()}    ${env_after.strip()}
     Should Be Equal    ${key_before.strip()}    ${key_after.strip()}
+    # The new scoped credential is checked locally; never return either secret.
+    ${rc} =    Execute Command    runagent -m ${APP} python3 -c 'import hashlib,hmac; from pathlib import Path; e=dict(line.split("=",1) for line in Path("vaultwarden.env").read_text().splitlines()); s=e.get("SSO_CLIENT_SECRET", ""); assert s and hmac.compare_digest(e.get("NS8_DEVICE_API_SECRET", ""), hmac.new(s.encode(), b"ns8-app-devices-v1", hashlib.sha256).hexdigest())'    return_rc=True    return_stdout=False
+    Should Be Equal As Integers    ${rc}    0
     ${rc} =    Execute Command    runagent -m ${APP} grep -Fx 'SSO_AUTH_ONLY_NOT_SESSION=true' vaultwarden.env    return_rc=True    return_stdout=False
     Should Be Equal As Integers    ${rc}    0
     ${value} =    Execute Command    runagent -m ${APP} podman exec vaultwarden-app printenv SSO_AUTH_ONLY_NOT_SESSION
@@ -226,6 +229,8 @@ Pasta gateway regression with trusted test certificate
     SSHLibrary.Put File    ${CURDIR}/../network/run.py    ${fixture}/tests/network/run.py
     SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_network.py    ${fixture}/imageroot/pypkg/vaultwarden_network.py
     SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_config.py    ${fixture}/imageroot/pypkg/vaultwarden_config.py
+    SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_admin.py    ${fixture}/imageroot/pypkg/vaultwarden_admin.py
+    SSHLibrary.Put File    ${CURDIR}/../../imageroot/pypkg/vaultwarden_credentials.py    ${fixture}/imageroot/pypkg/vaultwarden_credentials.py
     ${out}    ${err}    ${rc} =    Execute Command    runagent -m ${APP} sh -c 'VW_RUNTIME_IMAGE="$VAULTWARDEN_REWORKED_SERVER_IMAGE" python3 ${fixture}/tests/network/run.py'    return_rc=True    return_stdout=True    return_stderr=True
     Should Be Equal As Integers    ${rc}    0    ${out}\n${err}
 

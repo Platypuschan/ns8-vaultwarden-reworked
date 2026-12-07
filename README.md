@@ -1,5 +1,7 @@
 # ns8-vaultwarden-reworked
 
+**Entwicklungsstand Anwendungsgeräte:** Dieser Branch benötigt den passenden IdP-Build mit `app_devices_url`-Unterstützung; die frühere Mindestangabe rc.4 reicht für diese Erweiterung nicht. Der geprüfte Kandidat steht unveränderlich in `IDP_IMAGE`, sein Quellstand in `IDP_REF`. IdP zuerst aktualisieren. Die native IdP-Kontoseite bietet anschließend **Anwendungsgeräte** mit registrierten Vaultwarden-Geräten und Einzelwiderruf, getrennt von SSO-Sitzungen. [Vertrag, Grenzen und Prüfungen](docs/APP-DEVICE-SESSIONS.md). Dies ist noch keine Release- oder Rolloutfreigabe.
+
 Vaultwarden 1.37.4 für NethServer 8, Version **0.1.0**: direkter Adminzugang im Anwendungsbereich des Cluster-Managers, SSO-only und administrative AD-Gruppenfreigabe über `idp-reworked` (ab 0.1.0-rc.4).
 
 Ab rc.3 wird ein lokaler IdP unter `pasta` automatisch über Podmans Host-Gateway erreicht. Die Zuordnung wird bei jedem Dienststart erneuert. [Netzwerkkorrektur und Update von rc.2](docs/NETWORK-FIX.md).
