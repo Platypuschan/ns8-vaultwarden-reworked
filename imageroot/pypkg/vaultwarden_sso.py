@@ -66,6 +66,7 @@ def prepare(config):
         'access_token_lifespan': 600,
         'access_required': True,
         'expected_access_group': config['required_group'],
+        'app_devices_url': 'https://' + config['host'] + '/identity/ns8/devices',
     })
     env = policy.environment(config, registration, policy.admin_token(),
         policy.frame_ancestors(cluster_hostnames()))

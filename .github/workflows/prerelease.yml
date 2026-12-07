@@ -25,7 +25,7 @@ jobs:
       version: ${{ steps.images.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - run: pip install requests jsonschema
+      - run: pip install requests jsonschema pyyaml
       - run: sudo apt-get update && sudo apt-get install -y libargon2-1
       - run: python3 -m unittest discover -s tests -p 'test_*.py' -v
       - run: python3 tests/check_syntax.py
@@ -56,6 +56,57 @@ jobs:
           podman build --layers -t "$base/vaultwarden-reworked:$tag" --build-arg "VAULTWARDEN_IMAGE=$base/vaultwarden-reworked-server@$digest" -f Containerfile .
           podman push "$base/vaultwarden-reworked:$tag"
           printf 'image=%s/vaultwarden-reworked:%s\nruntime=%s/vaultwarden-reworked-server\ncandidate=%s\nversion=%s\n' "$base" "$tag" "$base" "$tag" "$version" >> "$GITHUB_OUTPUT"
+  app-devices:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: pip install requests websockets
+      - run: sudo apt-get update && sudo apt-get install -y podman
+      - name: Device ownership, upgrade, targeted revocation and notifications
+        env:
+          VW_RUNTIME_IMAGE: ${{ needs.build.outputs.runtime }}:${{ needs.build.outputs.candidate }}
+        run: |
+          set -Eeuo pipefail
+          python3 tests/app-devices/runtime_bridge.py --image "$VW_RUNTIME_IMAGE" --stage security
+          VW_LEGACY_ENROLLMENT_IMAGE=ghcr.io/platypuschan/vaultwarden-reworked-server@sha256:0020ceec042689499880786e6224ab2b030d33864e2e063c4a73f6a9448ad91e python3 tests/app-devices/runtime_bridge.py --image "$VW_RUNTIME_IMAGE" --stage security
+          python3 tests/app-devices/notifications.py --image "$VW_RUNTIME_IMAGE"
+      - name: Deterministic concurrent refresh and re-login regressions
+        run: |
+          set -Eeuo pipefail
+          python3 tests/app-devices/build_runtime.py --race-hooks --tag localhost/vw-device-race:fixture
+          python3 tests/app-devices/refresh_race.py --image localhost/vw-device-race:fixture
+  app-devices-account:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: device-idp
+        run: printf 'ref=%s\n' "$(cat APP_DEVICES_IDP_REF)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: Platypuschan/ns8-idp-reworked
+          ref: ${{ steps.device-idp.outputs.ref }}
+          path: .test-app-device-idp
+          persist-credentials: false
+      - run: pip install requests cryptography playwright
+      - run: python3 -m playwright install --with-deps chromium
+      - run: sudo apt-get update && sudo apt-get install -y podman
+      - name: Native account console and both actual runtimes with optimized PostgreSQL
+        env:
+          VW_RUNTIME_IMAGE: ${{ needs.build.outputs.runtime }}:${{ needs.build.outputs.candidate }}
+        run: |
+          set -Eeuo pipefail
+          python3 .test-app-device-idp/tests/app-devices/run_combined.py \
+            --idp-image "$(cat APP_DEVICES_IDP_IMAGE)" \
+            --vaultwarden-image "$VW_RUNTIME_IMAGE" \
+            --vaultwarden-source "$PWD" --optimized
   protocol:
     needs: build
     runs-on: ubuntu-26.04
@@ -130,7 +181,7 @@ jobs:
       script: ${{ matrix.bootstrap && 'tests/ns8/bootstrap-rocky.sh' || 'test-module-install.sh' }}
   publish:
     if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
-    needs: [build, protocol, admin-browser, qemu]
+    needs: [build, app-devices, app-devices-account, protocol, admin-browser, qemu]
     runs-on: ubuntu-26.04
     permissions:
       contents: write

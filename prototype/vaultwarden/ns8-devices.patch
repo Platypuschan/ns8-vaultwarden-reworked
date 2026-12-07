@@ -1,0 +1,48 @@
+--- a/src/api/identity.rs
++++ b/src/api/identity.rs
+@@ -1,3 +1,6 @@
++#[path = "ns8_devices.rs"]
++mod ns8_devices;
++
+ use chrono::Utc;
+ use num_traits::FromPrimitive;
+ use rocket::{
+@@ -41,7 +44,8 @@
+ };
+ 
+ pub fn routes() -> Vec<Route> {
+-    routes![
++    let mut routes = ns8_devices::routes();
++    routes.extend(routes![
+         login,
+         post_prelogin,
+         prelogin_password,
+@@ -52,7 +56,8 @@
+         authorize,
+         oidcsignin,
+         oidcsignin_error
+-    ]
++    ]);
++    routes
+ }
+ 
+ #[post("/connect/token", data = "<data>")]
+--- a/src/db/models/device.rs
++++ b/src/db/models/device.rs
+@@ -169,6 +169,16 @@
+                 ).map_res("Error saving device")
+             }
+         }
++    }
++
++    /// Atomic, ownership-scoped deletion. Never calls user-wide deauthorization.
++    pub async fn delete_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Result<bool, crate::error::Error> {
++        conn.run(move |conn| {
++            diesel::delete(devices::table.filter(devices::uuid.eq(uuid)).filter(devices::user_uuid.eq(user_uuid)))
++                .execute(conn)
++                .map(|affected| affected == 1)
++                .map_res("Error removing registered device")
++        }).await
+     }
+ 
+     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
