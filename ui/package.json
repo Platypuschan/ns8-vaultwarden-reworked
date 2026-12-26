@@ -41,7 +41,9 @@
   "resolutions": {
     "flat-cache/flatted": "^3.4.2",
     "external-editor/tmp": "^0.2.6",
-    "node-gyp/undici": "^8.12.2"
+    "node-gyp/undici": "^8.12.2",
+    "tar@npm:^7.5.7": "npm:tar@8.2.1",
+    "semver@npm:^7.3.5": "npm:semver@7.8.6"
   },
   "packageManager": "yarn@4.19.0"
 }

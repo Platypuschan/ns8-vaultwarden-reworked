@@ -1,3 +1,8 @@
+# 0.2.0-rc.3 – Alpine-Runtime, UI-Abhängigkeiten
+
+- Der Vaultwarden-Server läuft auf dem Alpine-Image (musl-Build der unveränderten Patches) statt auf Debian, plus aktuelle Alpine-Sicherheitsupdates. Die Datenbank (SQLite) und alle Einstellungen bleiben unverändert.
+- UI: `tar` 8.2.1 und `semver` 7.8.6 (Sicherheitsmeldungen der Build-Abhängigkeiten).
+
 # 0.2.0-rc.2 – Vaultwarden 1.38.0
 
 - Server auf Vaultwarden 1.38.0 (Quellstand d9c15a5, Basisimage mit Web-Vault 1.38.0, Rust 1.100.1); API-Key-Sperre und native NS8-Adminseiten auf den neuen Stand übertragen.

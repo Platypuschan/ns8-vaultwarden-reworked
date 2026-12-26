@@ -18,7 +18,7 @@ COPY imageroot /imageroot
 COPY --from=credential-verifier /out/ /imageroot/lib/
 COPY --from=ui /usr/src/ui/dist /ui
 ENTRYPOINT ["/"]
-ARG VAULTWARDEN_IMAGE=ghcr.io/platypuschan/vaultwarden-reworked-server@sha256:3540c0d3bec5378e9a72ae960b871865523bda5e6463c2a5a8feb93e370f8fa6
+ARG VAULTWARDEN_IMAGE=ghcr.io/platypuschan/vaultwarden-reworked-server@sha256:ee4e1282aec8d4fa0533dacc664b4cd1f72683f6513fb23f498cb45875464181
 LABEL org.opencontainers.image.source="https://github.com/Platypuschan/ns8-vaultwarden-reworked" \
       org.nethserver.authorizations="traefik@node:routeadm cluster:accountconsumer idp-reworked@any:clientadm" \
       org.nethserver.tcp-ports-demand="1" \
