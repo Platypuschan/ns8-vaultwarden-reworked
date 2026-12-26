@@ -1,8 +1,0 @@
-name: Historical prototype (disabled)
-on:
-  workflow_dispatch:
-jobs:
-  notice:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Use the Prepare prerelease workflow for the independent reworked modules."

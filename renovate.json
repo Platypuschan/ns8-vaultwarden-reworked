@@ -9,7 +9,7 @@
   "vulnerabilityAlerts": {
     "schedule": ["at any time"]
   },
-  "ignorePaths": ["**/node_modules/**", "ui/dist/**", "prototype/idp/**", "tests/historical_idp/**"],
+  "ignorePaths": ["**/node_modules/**", "ui/dist/**"],
   "customManagers": [
     {
       "customType": "regex",
