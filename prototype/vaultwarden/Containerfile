@@ -1,6 +1,8 @@
 # Minimal upstream change: SSO-only also refuses API-key login; native NS8 admin pages.
-FROM docker.io/library/rust:1.100.1-slim-trixie AS build
-RUN apt-get update && apt-get install -y --no-install-recommends git pkg-config libssl-dev build-essential ca-certificates && rm -rf /var/lib/apt/lists/*
+# Alpine/musl build: the Alpine runtime image has far fewer unfixed vulnerabilities than the Debian one.
+FROM docker.io/library/rust:1.100.1-alpine3.24 AS build
+RUN apk add --no-cache git pkgconf musl-dev openssl-dev openssl-libs-static build-base ca-certificates
+ENV OPENSSL_STATIC=1
 WORKDIR /src
 RUN git init . && git remote add origin https://github.com/dani-garcia/vaultwarden.git && git fetch --depth=1 origin d9c15a57f626348db121e48341e2a4c6b56b5547 && git checkout --detach FETCH_HEAD
 COPY deny-api-key-sso-only.patch /tmp/deny-api-key.patch
@@ -8,7 +10,9 @@ RUN git apply --check /tmp/deny-api-key.patch && git apply /tmp/deny-api-key.pat
 COPY ns8_admin.rs /src/src/api/ns8_admin.rs
 ENV CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LOW_LTO=false VW_VERSION=1.38.0-ns8
 RUN cargo build --locked --profile release-low --features sqlite
-FROM docker.io/vaultwarden/server@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950
+FROM docker.io/vaultwarden/server:1.38.0-alpine@sha256:2a74f1a9c84a5c51a516e506628b0ceadc4b86d59612857a724f4a0f91aa9707
+# Security updates of the Alpine packages (busybox, zlib) newer than the upstream image
+RUN apk upgrade --no-cache
 COPY --from=build /src/target/release-low/vaultwarden /vaultwarden
 LABEL org.opencontainers.image.source="https://github.com/Platypuschan/ns8-vaultwarden-reworked" \
       org.opencontainers.image.version="1.38.0-ns8" \
