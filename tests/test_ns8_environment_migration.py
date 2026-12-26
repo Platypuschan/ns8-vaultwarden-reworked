@@ -43,7 +43,7 @@ ALLOWED_IFRAME_ANCESTORS=
 class NativeEnvironmentMigrationTests(unittest.TestCase):
     def setUp(self):
         robot = (ROOT / 'tests/ns8/vaultwarden.robot').read_text()
-        self.section = robot.split('Upgrade configured rc.7 to persistent device sessions\n', 1)[1]
+        self.section = robot.split('Upgrade configured rc.7 keeps the configuration\n', 1)[1]
         self.section = self.section.split('\nSecond update preserves', 1)[0]
         self.commands = []
         for line in self.section.splitlines():
@@ -76,46 +76,13 @@ class NativeEnvironmentMigrationTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         return result.stdout.strip()
 
-    def test_native_device_key_check_enforces_derivation_without_disclosure(self):
-        commands = [command for _, command in self.commands
-                    if 'python3 -c' in command and 'NS8_DEVICE_API_SECRET' in command]
-        self.assertEqual(len(commands), 1, 'upgrade must verify the derived device credential')
-        command = commands[0]
-        command_line = next(line for line in self.section.splitlines() if command in line)
-        self.assertIn('return_rc=True', command_line)
-        self.assertIn('return_stdout=False', command_line)
-        variable = next(variable for variable, value in self.commands if value == command)
-        self.assertIn('Should Be Equal As Integers    ' + variable.removesuffix(' =') + '    0',
-                      self.section)
-        values = dict(line.split('=', 1) for line in self.migrated.splitlines())
-        key = values['NS8_DEVICE_API_SECRET']
-        secret = values['SSO_CLIENT_SECRET']
-        cases = {
-            'valid': (self.migrated, True),
-            'missing': (re.sub(r'^NS8_DEVICE_API_SECRET=.*\n', '', self.migrated, flags=re.M), False),
-            'wrong': (self.migrated.replace(key, '0' * 64), False),
-            'unscoped': (self.migrated.replace(key, secret), False),
-            'rotated_oidc': (self.migrated.replace(secret, 'other-fixture-secret'), False),
-            'empty_oidc': (self.migrated.replace(secret, ''), False),
-        }
-        for name, (content, valid) in cases.items():
-            with self.subTest(case=name):
-                result = self.run_native(command, content)
-                self.assertEqual(result.returncode == 0, valid,
-                                 'native derived-key assertion returned the wrong status')
-                self.assertEqual(result.stdout, '')
-                for credential in (key, secret, 'other-fixture-secret', 't' * 64):
-                    self.assertNotIn(credential, result.stdout + result.stderr)
-
     def test_rc7_migration_preserves_unrelated_environment(self):
         before = self.env_hash('${env_before} =', RC7_ENV)
         after = self.env_hash('${env_after} =', self.migrated)
         self.assertEqual(before, after)
-        for key in ('DOMAIN', 'SSO_CLIENT_SECRET', 'SSO_ONLY', 'NS8_DEVICE_API_SECRET_EXTRA'):
+        for key in ('DOMAIN', 'SSO_CLIENT_SECRET', 'SSO_ONLY'):
             with self.subTest(key=key):
                 original = self.migrated
-                if key == 'NS8_DEVICE_API_SECRET_EXTRA':
-                    original += key + '=original\n'
                 changed = re.sub(r'^' + key + '=.*$', key + '=changed', original, flags=re.M)
                 self.assertNotEqual(self.env_hash('${env_before} =', original),
                                     self.env_hash('${env_after} =', changed))

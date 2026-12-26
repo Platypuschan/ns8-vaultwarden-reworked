@@ -60,13 +60,12 @@ def prepare(config):
         'domain': config['domain'],
         'redirect_uris': ['https://' + config['host'] + '/identity/connect/oidc-signin'],
         'post_logout_redirect_uris': ['https://' + config['host'] + '/'],
-        # Keep the existing client token policy. Enrolled device sessions
-        # are independent of IdP session expiry (auth-only mode); access
+        # Keep the existing client token policy. Device sessions are
+        # independent of IdP session expiry (auth-only mode); access
         # removal is enforced by the AD revocation timer.
         'access_token_lifespan': 600,
         'access_required': True,
         'expected_access_group': config['required_group'],
-        'app_devices_url': 'https://' + config['host'] + '/identity/ns8/devices',
     })
     env = policy.environment(config, registration, policy.admin_token(),
         policy.frame_ancestors(cluster_hostnames()))

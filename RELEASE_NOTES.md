@@ -1,3 +1,10 @@
+# 0.2.0-rc.1 – Neuaufbau: nur benötigte Funktionen
+
+- **Entfallen:** Anwendungsgeräte (Geräteschnittstelle `/identity/ns8/devices`, Einzelwiderruf, Session-Generation samt Datenbankmigration, `app_devices_url`, `NS8_DEVICE_API_SECRET`, zugehörige CI-Jobs und Tests). Der Server trägt nur noch zwei Änderungen am Upstream-Stand: die API-Key-Sperre im SSO-only-Modus und die nativen NS8-Adminseiten.
+- **Bleibt:** Client-Gruppenregel, Widerruf-Timer, Guardian-Anbindung, Backup/Restore, angemeldete Geräte bleiben vom IdP-Sitzungsende unabhängig.
+- **Update:** Bestehende Instanzen behalten ihre Daten; die frühere Tabelle `ns8_device_revocations` bleibt ungenutzt in der Datenbank. Benötigt IdP 0.2.0-rc.1 oder neuer.
+- Altstand als Tag `legacy-0.1.7-rc.2`.
+
 # Vorbereitung 0.1.7-rc.2 – Geräteübersicht und Einzelwiderruf
 
 Noch kein veröffentlichtes Release und keine Rolloutfreigabe. Benötigt den passenden IdP-Build mit Anwendungsgeräte-Unterstützung (Vorbereitung 0.1.4-rc.6); der geprüfte unveränderliche Testkandidat ist in IDP_IMAGE gepinnt. Die frühere Mindestangabe IdP rc.4 reicht für diese Erweiterung nicht.
