@@ -21,6 +21,9 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import requests
+
+# Vaultwarden 1.38 refuses token requests without the client version header
+CLIENT_HEADERS = {'Bitwarden-Client-Version': '2026.11.0'}
 import types
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -294,14 +297,14 @@ class LoginTests(unittest.TestCase):
         s,r,target,verifier=self.auth('allowed',mobile=True)
         self.assertTrue(target and target.startswith('bitwarden://sso-callback'),f'HTTP {r.status_code}: {r.text[:200]}')
         code=parse_qs(urlsplit(target).query)['code'][0]
-        response=requests.post(self.vw_url+'/identity/connect/token',data={
+        response=requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
             'grant_type':'authorization_code','client_id':'mobile','scope':'api offline_access','code':code,'code_verifier':verifier,
             'redirect_uri':'bitwarden://sso-callback','deviceIdentifier':secrets.token_hex(16),
             'deviceName':'Protocol test Android','deviceType':'0'},timeout=20)
         self.assertEqual(response.status_code,200,response.text[:300])
         self.assertIn('access_token',response.json())
         # This is a new-device OIDC authentication, not biometric UI testing.
-        response=requests.post(self.vw_url+'/identity/connect/token',data={
+        response=requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
             'grant_type':'password','client_id':'mobile','scope':'api offline_access','username':'allowed@example.test',
             'password':'irrelevant','deviceIdentifier':secrets.token_hex(16),
             'deviceName':'Bypass test','deviceType':'0'},timeout=20)
@@ -428,7 +431,7 @@ class LoginTests(unittest.TestCase):
         _,r,target,verifier=self.auth('allowed',mobile=True)
         self.assertTrue(target and target.startswith('bitwarden://sso-callback'))
         code=parse_qs(urlsplit(target).query)['code'][0]
-        response=requests.post(self.vw_url+'/identity/connect/token',data={
+        response=requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
             'grant_type':'authorization_code','client_id':'mobile','scope':'api offline_access',
             'code':code,'code_verifier':verifier,'redirect_uri':'bitwarden://sso-callback',
             'deviceIdentifier':secrets.token_hex(16),'deviceName':'Prepare API key test','deviceType':'0'},timeout=20)
@@ -440,7 +443,7 @@ class LoginTests(unittest.TestCase):
             db.execute('UPDATE users SET api_key=? WHERE uuid=?',(key,uid))
         cmd('podman','exec',self.samba,'samba-tool','group','removemembers','services_vaultwarden','allowed')
         try:
-            response=requests.post(self.vw_url+'/identity/connect/token',data={
+            response=requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
                 'grant_type':'client_credentials','scope':'api','client_id':'user.'+uid,
                 'client_secret':key,'deviceIdentifier':secrets.token_hex(16),
                 'deviceName':'New CLI device after revocation','deviceType':'8'},timeout=20)
@@ -542,14 +545,14 @@ class LoginTests(unittest.TestCase):
         response of Vaultwarden."""
         _,r,target,verifier=self.auth(username,mobile=True)
         self.assertTrue(target and target.startswith('bitwarden://sso-callback'),f'HTTP {r.status_code}')
-        return requests.post(self.vw_url+'/identity/connect/token',data={
+        return requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
             'grant_type':'authorization_code','client_id':'mobile','scope':'api offline_access',
             'code':parse_qs(urlsplit(target).query)['code'][0],'code_verifier':verifier,
             'redirect_uri':'bitwarden://sso-callback','deviceIdentifier':secrets.token_hex(16),
             'deviceName':'Revocation test','deviceType':'0'},timeout=20)
 
     def refresh(self, refresh_token):
-        return requests.post(self.vw_url+'/identity/connect/token',data={
+        return requests.post(self.vw_url+'/identity/connect/token',headers=CLIENT_HEADERS,data={
             'grant_type':'refresh_token','client_id':'mobile','refresh_token':refresh_token},timeout=20)
 
     def test_18_device_session_survives_idp_logout(self):

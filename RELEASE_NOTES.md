@@ -1,3 +1,9 @@
+# 0.2.0-rc.2 – Vaultwarden 1.38.0
+
+- Server auf Vaultwarden 1.38.0 (Quellstand d9c15a5, Basisimage mit Web-Vault 1.38.0, Rust 1.100.1); API-Key-Sperre und native NS8-Adminseiten auf den neuen Stand übertragen.
+- UI-Abhängigkeiten (`@carbon/icons-vue`, `axios`).
+- Trivy-Analyse (Code scanning) für Server- und Modul-Image in der Prerelease-Pipeline.
+
 # 0.2.0-rc.1 – Neuaufbau: nur benötigte Funktionen
 
 - **Entfallen:** Anwendungsgeräte (Geräteschnittstelle `/identity/ns8/devices`, Einzelwiderruf, Session-Generation samt Datenbankmigration, `app_devices_url`, `NS8_DEVICE_API_SECRET`, zugehörige CI-Jobs und Tests). Der Server trägt nur noch zwei Änderungen am Upstream-Stand: die API-Key-Sperre im SSO-only-Modus und die nativen NS8-Adminseiten.
