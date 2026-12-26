@@ -73,13 +73,8 @@ def environment(config, registration, admin_token, ancestors=''):
         'SSO_ENABLED': 'true', 'SSO_ONLY': 'true',
         'SSO_AUTHORITY': issuer, 'SSO_CLIENT_ID': registration['client_id'],
         'SSO_CLIENT_SECRET': registration['client_secret'],
-        # Scoped to device listing/revocation; knowing it does not reveal the
-        # OIDC client secret or grant access to the admin API.
-        'NS8_DEVICE_API_SECRET': hmac.new(
-            registration['client_secret'].encode(), b'ns8-app-devices-v1',
-            hashlib.sha256).hexdigest(),
         'SSO_SCOPES': 'profile email', 'SSO_PKCE': 'true',
-        # Keep enrolled devices usable after the browser/IdP session ends.
+        # Keep devices usable after the browser/IdP session ends.
         # AD access removal is enforced by vaultwarden-revoke.timer.
         'SSO_AUTH_ONLY_NOT_SESSION': 'true', 'SIGNUPS_ALLOWED': 'false',
         'SSO_SIGNUPS_ALLOWED': 'true', 'SSO_SIGNUPS_MATCH_EMAIL': 'false',
