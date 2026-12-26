@@ -1,6 +1,6 @@
 {
-  "recipe": "runtime-a14e17e6416af91c",
-  "image": "ghcr.io/platypuschan/vaultwarden-reworked-server@sha256:7272ed57ae5428ba9e9ef7ffb8902f71374bc36c6cf404c224568dd12b783880",
-  "build_run": "https://github.com/Platypuschan/ns8-vaultwarden-reworked/actions/runs/51986372348",
+  "recipe": "runtime-8c45d4cd81713a2a",
+  "image": "ghcr.io/platypuschan/vaultwarden-reworked-server@sha256:3540c0d3bec5378e9a72ae960b871865523bda5e6463c2a5a8feb93e370f8fa6",
+  "build_run": "https://github.com/Platypuschan/ns8-vaultwarden-reworked/actions/runs/51994438338",
   "source_commit": "5ac4810aacb37e8aeed623d8ac6ce9dc763ceddd"
 }
