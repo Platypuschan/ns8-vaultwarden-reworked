@@ -23,6 +23,7 @@ jobs:
       runtime: ${{ steps.images.outputs.runtime }}
       candidate: ${{ steps.images.outputs.candidate }}
       version: ${{ steps.images.outputs.version }}
+      images: ${{ steps.images.outputs.images }}
     steps:
       - uses: actions/checkout@v7
       - run: pip install requests jsonschema pyyaml
@@ -55,7 +56,8 @@ jobs:
           [[ "$digest" == sha256:* ]] || exit 65
           podman build --layers -t "$base/vaultwarden-reworked:$tag" --build-arg "VAULTWARDEN_IMAGE=$base/vaultwarden-reworked-server@$digest" -f Containerfile .
           podman push "$base/vaultwarden-reworked:$tag"
-          printf 'image=%s/vaultwarden-reworked:%s\nruntime=%s/vaultwarden-reworked-server\ncandidate=%s\nversion=%s\n' "$base" "$tag" "$base" "$tag" "$version" >> "$GITHUB_OUTPUT"
+          images="$(jq -cn --arg runtime "$base/vaultwarden-reworked-server@$digest" --arg module "$base/vaultwarden-reworked:$tag" '[$runtime, $module]')"
+          printf 'image=%s/vaultwarden-reworked:%s\nruntime=%s/vaultwarden-reworked-server\ncandidate=%s\nversion=%s\nimages=%s\n' "$base" "$tag" "$base" "$tag" "$version" "$images" >> "$GITHUB_OUTPUT"
   protocol:
     needs: build
     runs-on: ubuntu-26.04
@@ -138,6 +140,19 @@ jobs:
       version_tag: ${{ needs.build.outputs.candidate }}
       install_args: *release_bootstrap
       script: ${{ matrix.bootstrap && 'tests/ns8/bootstrap-rocky.sh' || 'test-module-install.sh' }}
+  # Report vulnerabilities of the module and the server under Security > Code
+  # scanning. Not on pull requests (their token cannot upload results).
+  trivy:
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [build, qemu]
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      security-events: write
+    uses: NethServer/ns8-github-actions/.github/workflows/scan-with-trivy.yml@e35baed847065163e5fcb2fe396c968aa413827b # v1
+    with:
+      images: ${{ needs.build.outputs.images }}
   publish:
     if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
     needs: [build, protocol, admin-browser, qemu]
