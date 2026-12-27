@@ -11,6 +11,13 @@ jobs:
       - run: python3 -m pip install pyyaml
       - run: python3 -m unittest discover -s tests -p 'test_*.py' -v
       - run: python3 tests/check_syntax.py
+      - name: Source, base image, web vault, patch and cache provenance are coherent
+        run: |
+          set -Eeuo pipefail
+          version="$(sed -n 's#^FROM docker.io/vaultwarden/server:\([0-9.]*\)-alpine.*#\1#p' prototype/vaultwarden/Containerfile)"
+          git clone --quiet --depth 1 --branch "$version" https://github.com/dani-garcia/vaultwarden.git "$RUNNER_TEMP/vw"
+          git fetch --quiet --unshallow || true
+          python3 .github/scripts/verify_runtime_coherence.py --upstream "$RUNNER_TEMP/vw" --base-runner docker
   ui:
     runs-on: ubuntu-latest
     steps:

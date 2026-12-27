@@ -33,6 +33,11 @@ jobs:
             echo "The pinned runtime already matches $recipe"; exit 0
           fi
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vaultwarden-reworked-server:$recipe"
+          # Source, base image, web vault, patch and toolchain must belong together before anything is built
+          src="$(mktemp -d)"
+          version="$(sed -n 's#^FROM docker.io/vaultwarden/server:\([0-9.]*\)-alpine.*#\1#p' prototype/vaultwarden/Containerfile)"
+          git clone --quiet --depth 1 --branch "$version" https://github.com/dani-garcia/vaultwarden.git "$src"
+          python3 .github/scripts/verify_runtime_coherence.py --upstream "$src" --base-runner podman --no-cache 2>&1 | tee /tmp/coherence.txt || { echo '::error::runtime sources are not coherent (see above)'; exit 1; }
           podman build --layers -t "$image" -f prototype/vaultwarden/Containerfile prototype/vaultwarden
           podman run --rm --entrypoint /vaultwarden "$image" --version
           printf '%s' "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -41,7 +46,7 @@ jobs:
           [[ "$digest" == sha256:* ]] || exit 66
           old="$(jq -r .image runtime-cache.json | sed 's/.*@//')"
           jq --arg recipe "$recipe" --arg image "${image%:*}@$digest" \
-             --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --arg sha "$GITHUB_SHA" \
+             --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --arg sha "$(git rev-parse HEAD)" \
              '.recipe=$recipe | .image=$image | .build_run=$run | .source_commit=$sha' runtime-cache.json > runtime-cache.json.new
           mv runtime-cache.json.new runtime-cache.json
           sed -i "s#$old#$digest#" Containerfile
