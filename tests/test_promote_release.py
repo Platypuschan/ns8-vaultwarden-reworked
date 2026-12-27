@@ -69,7 +69,10 @@ class PromoteRelease(unittest.TestCase):
         (bin_dir / 'skopeo').write_text(f'#!/bin/bash\n[[ "$1" == copy ]] && echo "copy $*" >> "{self.log}"\nexec {real_skopeo} "$@"\n')
         (bin_dir / 'gh').write_text(f'''#!/bin/bash
 case "$1 $2" in
-  "release view") [[ -f "{self.releases}/$3" ]] ;;
+  "release view")
+     if [[ -n "${{GH_VIEW_FAIL:-}}" ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+     if [[ -f "{self.releases}/$3" ]]; then exit 0; fi
+     echo "release not found" >&2; exit 1 ;;
   "release create") echo "release $*" >> "{self.log}"; mkdir -p "{self.releases}"; touch "{self.releases}/$3" ;;
   *) exit 99 ;;
 esac
@@ -161,6 +164,37 @@ esac
         r = self.promote(SOURCE_MODULE='127.0.0.1:1/app/module:candidate-1')
         self.assertEqual((r.returncode, self.writes()), (1, []))
 
+    def test_invalid_release_inputs_write_nothing(self):
+        (self.tmp / 'empty.md').write_text('')
+        cases = (dict(RELEASE_TARGET=''), dict(RELEASE_TARGET='main'), dict(RELEASE_TARGET='abc'), dict(RELEASE_TITLE=''),
+                 dict(NOTES_FILE=str(self.tmp / 'missing.md')), dict(NOTES_FILE=str(self.tmp / 'empty.md')), dict(NOTES_FILE=''))
+        for overrides in cases:
+            with self.subTest(**overrides):
+                env = dict(self.env, **overrides)
+                r = run('bash', str(SCRIPT), env=env)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn('promotion denied', r.stderr)
+                self.assertEqual(self.writes(), [], 'no registry or release write before the inputs are valid')
+                self.assertEqual((self.tags('module'), self.tags('runtime')), (None, None))
+        env = dict(self.env); env.pop('RELEASE_TARGET')
+        r = run('bash', str(SCRIPT), env=env)
+        self.assertEqual((r.returncode, self.writes()), (1, []))
+
+    def test_a_github_read_error_is_not_read_as_absent_release(self):
+        r = self.promote(GH_VIEW_FAIL='1')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('cannot read the GitHub release', r.stderr)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual((self.tags('module'), self.tags('runtime')), (None, None))
+
+    def test_a_partly_published_artifact_resumes_when_the_release_is_missing_only(self):
+        self.assertEqual(self.promote().returncode, 0)
+        (self.releases / self.version).unlink()
+        before = len(self.writes())
+        r = self.promote()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([w.split()[0] for w in self.writes()[before:]], ['release'], 'only the missing release is created')
+
     def test_existing_release_is_not_created_twice(self):
         (self.releases).mkdir(); (self.releases / self.version).touch()
         r = self.promote()
@@ -171,8 +205,8 @@ esac
 class ScriptContract(unittest.TestCase):
     def test_the_script_validates_before_any_registry_access(self):
         text = SCRIPT.read_text()
-        first_registry_call = min(text.index('skopeo inspect'), text.index('gh release view'))
-        for check in ('QEMU_RESULT', 'SCAN_RESULT', 'a stable release needs', 'must be released as stable'):
+        first_registry_call = min(text.index('skopeo inspect'), text.index('gh release view'), text.index('release_state_of)'))
+        for check in ('QEMU_RESULT', 'SCAN_RESULT', 'a stable release needs', 'must be released as stable', 'RELEASE_TARGET must be', 'RELEASE_TITLE is not set', 'is not a non-empty file'):
             self.assertLess(text.index(check), first_registry_call, check)
         self.assertLess(text.index('state_of "$DEST_RUNTIME"'), text.index('skopeo copy'))
 

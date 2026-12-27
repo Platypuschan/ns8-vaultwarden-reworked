@@ -35,6 +35,14 @@ if [[ "$STABLE" == false && "$VERSION" != *-* ]]; then fail "version $VERSION ha
 [[ "${SCAN_RESULT:-}" == success ]] || fail "the scan policy did not pass (result: '${SCAN_RESULT:-unset}')"
 [[ "$DEST_MODULE" == *":$VERSION" && "$DEST_RUNTIME" == *":$VERSION" ]] || fail "destinations must be version tags of $VERSION"
 
+# Everything the release needs is checked before the first network access, so that no
+# registry write can be followed by a rejected release.
+[[ "${RELEASE_TARGET:-}" =~ ^[0-9a-f]{40}$ ]] || fail "RELEASE_TARGET must be the full commit id of the release (got '${RELEASE_TARGET:-unset}')"
+[[ -n "${RELEASE_TITLE:-}" ]] || fail "RELEASE_TITLE is not set"
+[[ -n "${NOTES_FILE:-}" && -f "$NOTES_FILE" && -s "$NOTES_FILE" ]] || fail "NOTES_FILE '${NOTES_FILE:-unset}' is not a non-empty file"
+command -v skopeo >/dev/null || fail "skopeo is not installed"
+command -v gh >/dev/null || fail "gh is not installed"
+
 tls=()
 if [[ "${REGISTRY_TLS_VERIFY:-true}" == false ]]; then tls=(--tls-verify=false); fi
 
@@ -63,7 +71,21 @@ module_state="$(state_of "$DEST_MODULE" "$module_digest")"
 runtime_state="$(state_of "$DEST_RUNTIME" "$runtime_digest")"
 if [[ "$module_state" == different ]]; then fail "$DEST_MODULE exists with another digest than the tested candidate; existing versions are immutable"; fi
 if [[ "$runtime_state" == different ]]; then fail "$DEST_RUNTIME exists with another digest than the tested runtime; existing versions are immutable"; fi
-if gh release view "$VERSION" >/dev/null 2>&1; then release_state=present; else release_state=absent; fi
+# present | absent; only "release not found" means absent, any other failure (network, rights,
+# server error) stops the run before anything is written
+release_state_of() {
+    local error
+    error="$(mktemp)"
+    if gh release view "$VERSION" >/dev/null 2>"$error"; then
+        rm -f "$error"; echo present
+    elif grep -qiE 'release not found|not found' "$error"; then
+        rm -f "$error"; echo absent
+    else
+        cat "$error" >&2; rm -f "$error"
+        fail "cannot read the GitHub release $VERSION"
+    fi
+}
+release_state="$(release_state_of)"
 
 # ---- 3./4. write what is missing ------------------------------------------------------
 copy_checked() {
@@ -75,7 +97,7 @@ if [[ "$module_state" == absent ]]; then copy_checked "$SOURCE_MODULE" "$DEST_MO
 if [[ "$runtime_state" == absent ]]; then copy_checked "$SOURCE_RUNTIME" "$DEST_RUNTIME" "$runtime_digest"; else echo "$DEST_RUNTIME is already published ($runtime_digest)"; fi
 if [[ "$release_state" == absent ]]; then
     if [[ "$STABLE" == true ]]; then flag=--latest; else flag=--prerelease; fi
-    gh release create "$VERSION" --target "${RELEASE_TARGET:?}" "$flag" --title "${RELEASE_TITLE:?}" --notes-file "${NOTES_FILE:?}"
+    gh release create "$VERSION" --target "$RELEASE_TARGET" "$flag" --title "$RELEASE_TITLE" --notes-file "$NOTES_FILE"
 else
     echo "GitHub release $VERSION already exists"
 fi
