@@ -71,14 +71,16 @@ module_state="$(state_of "$DEST_MODULE" "$module_digest")"
 runtime_state="$(state_of "$DEST_RUNTIME" "$runtime_digest")"
 if [[ "$module_state" == different ]]; then fail "$DEST_MODULE exists with another digest than the tested candidate; existing versions are immutable"; fi
 if [[ "$runtime_state" == different ]]; then fail "$DEST_RUNTIME exists with another digest than the tested runtime; existing versions are immutable"; fi
-# present | absent; only "release not found" means absent, any other failure (network, rights,
-# server error) stops the run before anything is written
+# present | absent; ONLY gh's own message for a missing release - the single line
+# "release not found" - means absent. A generic "HTTP 404: Not Found" (wrong repository, no
+# access, a rights problem), 401/403, 5xx and network errors are not proof of absence and stop the
+# run before anything is written.
 release_state_of() {
     local error
     error="$(mktemp)"
     if gh release view "$VERSION" >/dev/null 2>"$error"; then
         rm -f "$error"; echo present
-    elif grep -qiE 'release not found|not found' "$error"; then
+    elif [[ "$(tr -d '\r' < "$error" | sed -e 's/[[:space:]]*$//')" == 'release not found' ]]; then
         rm -f "$error"; echo absent
     else
         cat "$error" >&2; rm -f "$error"

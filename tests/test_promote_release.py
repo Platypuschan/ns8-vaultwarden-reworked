@@ -70,7 +70,7 @@ class PromoteRelease(unittest.TestCase):
         (bin_dir / 'gh').write_text(f'''#!/bin/bash
 case "$1 $2" in
   "release view")
-     if [[ -n "${{GH_VIEW_FAIL:-}}" ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+     if [[ -n "${{GH_VIEW_FAIL:-}}" ]]; then echo "${{GH_VIEW_ERROR:-HTTP 502: Bad Gateway}}" >&2; exit 1; fi
      if [[ -f "{self.releases}/$3" ]]; then exit 0; fi
      echo "release not found" >&2; exit 1 ;;
   "release create") echo "release $*" >> "{self.log}"; mkdir -p "{self.releases}"; touch "{self.releases}/$3" ;;
@@ -186,6 +186,24 @@ esac
         self.assertIn('cannot read the GitHub release', r.stderr)
         self.assertEqual(self.writes(), [])
         self.assertEqual((self.tags('module'), self.tags('runtime')), (None, None))
+
+    def test_generic_not_found_and_access_errors_are_not_an_absent_release(self):
+        """R4.1: gh answers a wrong repository / missing rights with HTTP 404 Not Found as well."""
+        for message in ('HTTP 404: Not Found (https://api.github.com/repos/o/r/releases/tags/v1)',
+                        'HTTP 404: Not Found', 'Not Found', 'repository not found',
+                        'HTTP 401: Bad credentials', 'HTTP 403: Resource not accessible by integration',
+                        'release not found: rate limited', 'could not find release not found'):
+            with self.subTest(message=message):
+                r = self.promote(GH_VIEW_FAIL='1', GH_VIEW_ERROR=message)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn('cannot read the GitHub release', r.stderr)
+                self.assertEqual(self.writes(), [], 'no registry or release write')
+                self.assertEqual((self.tags('module'), self.tags('runtime')), (None, None))
+
+    def test_the_exact_missing_release_message_still_publishes(self):
+        r = self.promote(GH_VIEW_FAIL='1', GH_VIEW_ERROR='release not found')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(w.split()[0] for w in self.writes()), ['copy', 'copy', 'release'])
 
     def test_a_partly_published_artifact_resumes_when_the_release_is_missing_only(self):
         self.assertEqual(self.promote().returncode, 0)
