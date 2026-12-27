@@ -1,6 +1,16 @@
 {
   "description": "Binding promotion policy. A fixable CRITICAL or HIGH finding in the module or runtime image blocks the promotion. Unfixed findings are reported by the SARIF scan but do not block. Exceptions need id, reason and an expiry date.",
-  "fail_severities": ["CRITICAL", "HIGH"],
+  "fail_severities": [
+    "CRITICAL",
+    "HIGH"
+  ],
   "ignore_unfixed": true,
-  "exceptions": []
+  "exceptions": [],
+  "payload_exceptions": [
+    {
+      "path": "imageroot/lib/libargon2.so.1",
+      "reason": "libargon2-1 is installed from Debian in the Containerfile and only the shared library is copied into the module, without its dpkg record: Trivy cannot see it as a package. Review at each base image bump.",
+      "expires": "2027-03-31"
+    }
+  ]
 }

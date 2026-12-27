@@ -49,6 +49,15 @@ if [[ "${REGISTRY_TLS_VERIFY:-true}" == false ]]; then tls=(--tls-verify=false);
 # ---- 2. read state, no writes ----------------------------------------------------------
 digest_of() { skopeo inspect "${tls[@]}" "docker://$1" --format '{{.Digest}}'; }
 
+# ONLY the registry's own answer for a missing manifest or repository counts as absence. skopeo reports it as
+#   ... reading manifest TAG in HOST/REPOSITORY: manifest unknown     (or: name unknown)
+# A generic "404 Not Found" (a proxy, a wrong path, a rights problem), 401/403, 5xx and network errors are not
+# proof of absence: they stop the run before anything is written, so an existing version is never replaced.
+registry_says_absent() {
+    # the whole error output is exactly that one line, nothing else
+    [[ "$(grep -c . "$1")" -eq 1 ]] && grep -qE 'reading manifest [^[:space:]]+ in [^[:space:]]+: (manifest|name) unknown"?[[:space:]]*$' "$1"
+}
+
 # absent | same | different (any other error stops the run)
 state_of() {
     local reference="$1" expected="$2" error found
@@ -56,7 +65,7 @@ state_of() {
     if found="$(skopeo inspect "${tls[@]}" "docker://$reference" --format '{{.Digest}}' 2>"$error")"; then
         rm -f "$error"
         [[ "$found" == "$expected" ]] && echo same || echo different
-    elif grep -qiE 'manifest unknown|name unknown|not found' "$error"; then
+    elif registry_says_absent "$error"; then
         rm -f "$error"; echo absent
     else
         cat "$error" >&2; rm -f "$error"

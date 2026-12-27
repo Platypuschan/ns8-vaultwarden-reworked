@@ -213,6 +213,78 @@ esac
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([w.split()[0] for w in self.writes()[before:]], ['release'], 'only the missing release is created')
 
+    def shimmed_inspect_error(self, target, message):
+        """The real skopeo, except that the FIRST read of `target` answers with `message` (a tool seam: every
+        later read and every copy is real). Returns the marker file that shows the injection happened."""
+        real = shutil.which('skopeo'); shim = self.tmp / 'bin/skopeo'; once = self.tmp / ('read-failed-' + secrets.token_hex(3))
+        shim.write_text(f'''#!/bin/bash
+if [[ "$1" == inspect && "$*" == *"docker://{target}"* && ! -f "{once}" ]]; then
+ touch "{once}"
+ printf '%s\\n' '{message}' >&2
+ exit 1
+fi
+[[ "$1" == copy ]] && echo "copy $*" >> "{self.log}"
+exec "{real}" "$@"
+'''); shim.chmod(0o755)
+        return once
+
+    def test_an_ambiguous_registry_read_error_is_not_absence_and_keeps_an_existing_version(self):
+        """R4.2: a generic 404 / 401 / 403 / 5xx / network error is not the registry saying 'manifest unknown'."""
+        messages = (
+            'reading manifest: received unexpected HTTP status: 404 Not Found',
+            'level=fatal msg="Error parsing image name: reading manifest 1 in host/app/module: received unexpected HTTP status: 404 Not Found"',
+            'reading manifest 1 in host/app/module: unauthorized: authentication required',
+            'reading manifest 1 in host/app/module: denied: requested access to the resource is denied',
+            'reading manifest 1 in host/app/module: received unexpected HTTP status: 403 Forbidden',
+            'reading manifest 1 in host/app/module: received unexpected HTTP status: 502 Bad Gateway',
+            'pinging container registry host: dial tcp 127.0.0.1:1: connect: connection refused',
+            'Not Found', 'not found', 'repository not found',
+            'proxy says: manifest unknown', 'reading manifest 1 in host/app/module: manifest unknown but the cache is cold',
+            'reading manifest 1 in host/app/module: manifest unknown\nreading manifest: 404 Not Found',
+        )
+        for slot in ('DEST_MODULE', 'DEST_RUNTIME'):
+            for index, message in enumerate(messages):
+                with self.subTest(slot=slot, message=message[:60]):
+                    version = f'{self.version}x{index}{slot[5].lower()}'
+                    self.set_version(version)
+                    repo = 'module' if slot == 'DEST_MODULE' else 'runtime'
+                    # an existing, foreign artifact holds the version tag of the destination that cannot be read reliably
+                    self.assertEqual(run('skopeo', 'copy', '--src-tls-verify=false', '--dest-tls-verify=false', '--preserve-digests',
+                                         f'docker://{self.host}/app/foreign:x', f'docker://{self.host}/app/{repo}:{version}').returncode, 0)
+                    marker = self.shimmed_inspect_error(self.env[slot], message)
+                    log_before = len(self.writes())
+                    r = self.promote()
+                    self.assertTrue(marker.exists(), 'the ambiguous read was really injected')
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn('cannot read', r.stderr)
+                    self.assertEqual(len(self.writes()), log_before, 'no registry or release write after an ambiguous read')
+                    self.assertEqual(self.tags(repo, version), self.foreign_digest, 'the existing version is preserved')
+                    other = 'runtime' if repo == 'module' else 'module'
+                    self.assertEqual(self.tags(other, version), None)
+                    self.assertFalse(self.releases.exists() and (self.releases / version).exists())
+        self.restore_shim()
+
+    def test_the_registrys_own_manifest_or_name_unknown_is_absence_and_publishes(self):
+        for index, message in enumerate(('level=fatal msg="Error parsing image name \\"docker://h/app/m:1\\": reading manifest 1 in h/app/m: manifest unknown"',
+                                         'reading manifest 1 in h/app/m: name unknown')):
+            with self.subTest(message=message):
+                version = f'{self.version}p{index}'
+                self.set_version(version)
+                self.shimmed_inspect_error(self.env['DEST_MODULE'], message)
+                before = len(self.writes())
+                r = self.promote()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(sorted(w.split()[0] for w in self.writes()[before:]), ['copy', 'copy', 'release'])
+                self.assertEqual((self.tags('module', version), self.tags('runtime', version)), (self.module_digest, self.runtime_digest))
+        self.restore_shim()
+
+    def set_version(self, version):
+        self.env['VERSION'] = version; self.set_destinations()
+
+    def restore_shim(self):
+        shim = self.tmp / 'bin/skopeo'; real = shutil.which('skopeo')
+        shim.write_text(f'#!/bin/bash\n[[ "$1" == copy ]] && echo "copy $*" >> "{self.log}"\nexec {real} "$@"\n'); shim.chmod(0o755)
+
     def test_existing_release_is_not_created_twice(self):
         (self.releases).mkdir(); (self.releases / self.version).touch()
         r = self.promote()

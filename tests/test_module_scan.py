@@ -1,28 +1,44 @@
-"""The binding scan gate against the ACTUALLY built scratch module (opt-in: SCAN_E2E=1).
+"""The binding scan gate against the ACTUALLY built scratch module and a real OS runtime (opt-in: SCAN_E2E=1).
 
-Real: the repository's own module build, skopeo's docker-archive export, the pinned Trivy 0.77.0 image.
+Real: the repository's own module build, skopeo's docker-archive export, the pinned Trivy 0.77.0 image run
+through .github/scripts/scan-image (which also writes the scan evidence), the real alpine runtime.
 A scratch payload module has no OS or language package, so Trivy legitimately reports no Results. The
-policy must accept exactly that report - and only with the proven identity of the scanned archive - while
-fabricated, trimmed, mismatching or unbound reports of the same shape stay blocked.
+policy must accept exactly that report - only with the archive's identity, the archive's own proof of a
+package-free payload and the evidence of a vulnerability scan - while fabricated, trimmed, tampered or
+unbound reports of the same shape, a trimmed OS runtime and a secret-only scan stay blocked.
 Boundary: local image names only (nothing is published); no CVE database fixture is invented.
+
+Cleanup removes ONLY what this test created and registered (its image name, the builders and scanner
+containers it recorded, the image's own ancestors that nobody else uses) - never a store-wide
+before/after difference, so resources of concurrent jobs survive.
 """
 import copy
+import hashlib
+import importlib.util
+import io
 import json
 import os
-import re
 import secrets
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / '.github/scripts/scan_policy.py'
+SCAN_IMAGE = ROOT / '.github/scripts/scan-image'
 POLICY = ROOT / '.github/trivy-policy.json'
 E2E = os.environ.get('SCAN_E2E') == '1'
 TRIVY = os.environ.get('SCAN_TRIVY_IMAGE', 'ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36')
 OTHER = os.environ.get('SCAN_OTHER_IMAGE', 'docker.io/library/busybox:latest')
+RUNTIME = os.environ.get('SCAN_RUNTIME_IMAGE', 'docker.io/library/alpine:3.24.2')
+IMAGE_NAME = 'vaultwarden-reworked'
+
+_spec = importlib.util.spec_from_file_location('scan_policy_under_test', SCRIPT)
+scan_policy = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(scan_policy)
 
 
 def run(*args, **kw):
@@ -30,72 +46,140 @@ def run(*args, **kw):
     return subprocess.run(args, **kw)
 
 
-def image_ids():
-    return set(run('podman', 'images', '-aq', '--no-trunc').stdout.split())
-
-
-def build_module(image):
+def build_module(image, env_extra=None):
     # the module stage exactly as build-images.sh's second command (the server image is not needed: it only
     # appears as the org.nethserver.images label)
-    return run('buildah', 'bud', '--layers', '-t', image, '-f', 'Containerfile', '.', cwd=ROOT)
+    return run('buildah', 'bud', '--layers', '-t', image, '-f', 'Containerfile', '.', cwd=ROOT, env=dict(os.environ, **(env_extra or {})))
+
+
+def ancestors(image):
+    """IDs of the parent chain of an image (what its own build created)."""
+    chain, current = [], image
+    for _ in range(64):
+        parent = run('podman', 'image', 'inspect', current, '--format', '{{.Parent}}').stdout.strip()
+        if not parent:
+            break
+        chain.append(parent); current = parent
+    return chain
+
+
+def tamper(archive, out, extra=None, fix_identity=False):
+    """Copy of a docker-archive whose first layer additionally holds `extra` ({name: bytes}).
+    fix_identity=False leaves the configuration's DiffID alone (the layer no longer hashes to it)."""
+    with tarfile.open(archive) as src:
+        members = {m.name: src.extractfile(m).read() for m in src.getmembers() if m.isfile()}
+    manifest = json.loads(members['manifest.json'])
+    layer_name = manifest[0]['Layers'][0]
+    layer = io.BytesIO(members[layer_name])
+    with tarfile.open(fileobj=layer, mode='a') as t:
+        for name, data in (extra or {}).items():
+            info = tarfile.TarInfo(name); info.size = len(data); info.mode = 0o644; t.addfile(info, io.BytesIO(data))
+    members[layer_name] = layer.getvalue()
+    if fix_identity:
+        config = json.loads(members[manifest[0]['Config']])
+        config['rootfs']['diff_ids'][0] = 'sha256:' + hashlib.sha256(members[layer_name]).hexdigest()
+        members[manifest[0]['Config']] = json.dumps(config).encode()
+    with tarfile.open(out, 'w') as t:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name); info.size = len(data); t.addfile(info, io.BytesIO(data))
+    return out
 
 
 @unittest.skipUnless(E2E, 'set SCAN_E2E=1 (needs buildah, podman, skopeo and the pinned Trivy image)')
 class ModuleScan(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # everything this test may remove is registered BEFORE it is created
+        cls.owned_builders, cls.owned_containers, cls.owned_ancestors = [], [], []
         cls.tmp = Path(tempfile.mkdtemp(prefix='module-scan-')); os.chmod(cls.tmp, 0o755)
-        cls.image = 'localhost/module-scan-' + secrets.token_hex(4) + '/vaultwarden-reworked'
-        cls.before = image_ids(); cls.containers = set(run('buildah', 'containers', '-q').stdout.split())
+        cls.image = 'localhost/module-scan-' + secrets.token_hex(4) + '/' + IMAGE_NAME
+        cls.builder_log = cls.tmp / 'builders.log'
         cls.addClassCleanup(cls.cleanup)
-        r = build_module(cls.image)
+        shim = cls.tmp / 'bin'; shim.mkdir()
+        real = shutil.which('buildah')
+        (shim / 'buildah').write_text(f'#!/bin/bash\nif [[ "$1" == from ]]; then\n result="$("{real}" "$@")" || exit $?\n'
+                                      f' printf "%s\\n" "$result" >> "{cls.builder_log}"\n printf "%s\\n" "$result"\nelse exec "{real}" "$@"; fi\n')
+        (shim / 'buildah').chmod(0o755)
+        r = build_module(cls.image, {'PATH': f'{shim}:{os.environ["PATH"]}'})
         assert r.returncode == 0, r.stderr[-2000:]
-        cls.archive = cls.tmp / 'image-1.tar'
-        r = run('skopeo', 'copy', 'containers-storage:' + cls.image, f'docker-archive:{cls.archive}:scan:latest')
-        assert r.returncode == 0, r.stderr
-        cls.other = cls.tmp / 'image-2.tar'
-        r = run('skopeo', 'copy', 'docker://' + OTHER, f'docker-archive:{cls.other}:scan:latest')
-        assert r.returncode == 0, r.stderr
-        cls.report = cls.tmp / 'report-1.json'
-        r = run('podman', 'run', '--rm', '--name', 'module-scan-trivy-' + secrets.token_hex(4), '-v', f'{cls.tmp}:/work:ro', TRIVY,
-                'image', '--input', '/work/image-1.tar', '--format', 'json', '--scanners', 'vuln', '--quiet')
-        assert r.returncode == 0, r.stderr
-        cls.report.write_text(r.stdout); cls.data = json.loads(r.stdout)
+        cls.owned_ancestors = ancestors(cls.image)
+        cls.archive, cls.report_path, cls.evidence_path = cls.scan_dir('module', 'containers-storage:' + cls.image)
+        cls.runtime = cls.scan_dir('runtime', 'docker://' + RUNTIME)
+        cls.data = json.loads(cls.report_path.read_text())
+        cls.other = cls.tmp / 'other.tar'
+        r = run('skopeo', 'copy', 'docker://' + OTHER, f'docker-archive:{cls.other}:scan:latest'); assert r.returncode == 0, r.stderr
+
+    @classmethod
+    def scan_dir(cls, label, source):
+        work = cls.tmp / label; work.mkdir(); os.chmod(work, 0o777)
+        r = run('skopeo', 'copy', source, f'docker-archive:{work}/image-1.tar:scan:latest'); assert r.returncode == 0, r.stderr
+        name = f'module-scan-trivy-{label}-' + secrets.token_hex(4)
+        cls.owned_containers.append(name)
+        r = run('bash', str(SCAN_IMAGE), str(work), '1', env=dict(os.environ, TRIVY_IMAGE=TRIVY, CONTAINER_ENGINE='podman', SCAN_CONTAINER_NAME=name))
+        assert r.returncode == 0, r.stderr[-2000:]
+        return work / 'image-1.tar', work / 'report-1.json', work / 'evidence-1.json'
 
     @classmethod
     def cleanup(cls):
-        for c in set(run('buildah', 'containers', '-q').stdout.split()) - cls.containers:
-            run('buildah', 'rm', c)
-        run('podman', 'rmi', '-f', cls.image)
-        for i in image_ids() - cls.before:
-            run('podman', 'rmi', '-f', i)
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        """Only registered resources; shared layers are removed unforced, so a layer someone else uses stays."""
+        tmp = getattr(cls, 'tmp', None)
+        builder_log = getattr(cls, 'builder_log', None)
+        builders = list(getattr(cls, 'owned_builders', []))
+        if builder_log is not None and builder_log.exists():
+            builders += builder_log.read_text().split()
+        for name in getattr(cls, 'owned_containers', []):
+            run('podman', 'rm', '-f', '--volumes', name)
+        for builder in dict.fromkeys(builders):
+            run('buildah', 'rm', builder)
+        image = getattr(cls, 'image', None)
+        if image:
+            run('podman', 'rmi', '-f', image)                 # the name this test chose
+        for parent in getattr(cls, 'owned_ancestors', []):
+            run('podman', 'rmi', parent)
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-    def policy(self, report, archive='default', extra=()):
-        path = self.tmp / 'candidate.json'; path.write_text(json.dumps(report))
+    def policy(self, report, archive='default', evidence='default', extra=(), report_name='candidate.json'):
+        path = self.tmp / report_name; path.write_text(json.dumps(report))
         args = ['python3', '-I', str(SCRIPT), '--policy', str(POLICY)]
         archive = self.archive if archive == 'default' else archive
+        evidence = self.evidence_path if evidence == 'default' else evidence
         if archive is not None: args += ['--image-archive', str(archive)]
+        if evidence is not None: args += ['--scan-evidence', str(evidence)]
         return run(*args, *extra, str(path))
 
+    # ---- the real scratch module ---------------------------------------------------------------
     def test_the_real_scratch_module_has_no_results_and_is_a_real_trivy_0_77_0_scan(self):
         self.assertEqual(self.data['Trivy']['Version'], '0.77.0')
         self.assertFalse(self.data.get('Results'), 'a scratch payload has nothing Trivy can match')
         self.assertEqual(self.data['ArtifactType'], 'container_image')
         self.assertTrue(self.data['Metadata']['DiffIDs'])
 
-    def test_the_actual_scan_of_the_actual_module_passes_with_the_archive_identity(self):
+    def test_scan_image_wrote_the_evidence_of_the_scan_that_really_ran(self):
+        evidence = json.loads(self.evidence_path.read_text())
+        self.assertEqual(evidence['scanners'], ['vuln'])
+        self.assertEqual(evidence['trivy_version'], '0.77.0')
+        self.assertEqual(evidence['archive_sha256'], hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertTrue(evidence['db']['UpdatedAt'] and evidence['db']['DownloadedAt'] and evidence['db']['Version'])
+
+    def test_the_actual_scan_of_the_actual_module_passes_with_archive_and_evidence(self):
         r = self.policy(self.data)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('OK scan policy', r.stdout)
 
-    def test_the_same_report_without_the_archive_binding_is_blocked(self):
-        r = self.policy(self.data, archive=None)
-        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('no --image-archive', r.stdout)
+    def test_the_same_report_without_archive_or_evidence_is_blocked(self):
+        for kw in (dict(archive=None), dict(evidence=None)):
+            r = self.policy(self.data, **kw)
+            self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('--scan-evidence', r.stdout)
 
     def test_a_report_of_another_image_does_not_pass_for_this_archive(self):
-        r = self.policy(self.data, archive=self.other)
+        evidence = json.loads(self.evidence_path.read_text())
+        evidence['archive_sha256'] = hashlib.sha256(self.other.read_bytes()).hexdigest()
+        (self.tmp / 'other-evidence.json').write_text(json.dumps(evidence))
+        r = self.policy(self.data, archive=self.other, evidence=self.tmp / 'other-evidence.json')
         self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('Metadata.ImageID', r.stdout)
+        r = self.policy(self.data, archive=self.other)                     # evidence of the module's archive
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('another archive', r.stdout)
 
     def test_fabricated_or_damaged_reports_of_the_same_shape_are_blocked(self):
         d = self.data
@@ -125,10 +209,113 @@ class ModuleScan(unittest.TestCase):
         r = self.policy(self.data, extra=('--image-archive', str(self.other)))
         self.assertEqual(r.returncode, 1); self.assertIn('once per report', r.stdout)
 
-    def test_the_workflow_binds_every_report_to_its_archive(self):
+    # ---- R5.2: the exception is tied to the bytes of a package-free payload ----------------------
+    def test_a_tampered_module_archive_is_not_a_package_free_payload(self):
+        cases = {
+            'layer no longer hashes to its DiffID': ({'imageroot/extra': b'x'}, False),
+            'consistent archive with an apk database': ({'lib/apk/db/installed': b'P:busybox\n'}, True),
+            'consistent archive with an OS release': ({'etc/os-release': b'ID=alpine\n'}, True),
+            'consistent archive with a lockfile': ({'ui/package-lock.json': b'{}'}, True),
+            'consistent archive with a binary': ({'imageroot/bin/evil': b'\x7fELF\x02\x01\x01\x00'}, True),
+        }
+        for label, (extra, fix) in cases.items():
+            with self.subTest(label):
+                archive = tamper(self.archive, self.tmp / 'tampered.tar', extra, fix)
+                evidence = json.loads(self.evidence_path.read_text())
+                evidence['archive_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()   # evidence of the tampered file itself
+                (self.tmp / 'tampered-evidence.json').write_text(json.dumps(evidence))
+                report = copy.deepcopy(self.data)
+                if fix:   # the attacker also brings the report's identity in line with the new archive
+                    image_id, diff_ids = scan_policy.archive_identity(archive)
+                    report['Metadata'].update(ImageID=image_id, DiffIDs=diff_ids, Layers=[{'DiffID': d} for d in diff_ids],
+                                              ImageConfig={**report['Metadata']['ImageConfig'], 'rootfs': {'type': 'layers', 'diff_ids': diff_ids}})
+                r = self.policy(report, archive=archive, evidence=self.tmp / 'tampered-evidence.json')
+                self.assertEqual(r.returncode, 1, r.stdout); self.assertNotIn('OK scan policy', r.stdout)
+
+    # ---- R5.2: a real OS runtime ---------------------------------------------------------------
+    def test_the_real_os_runtime_report_decides_by_its_findings_and_never_loses_its_coverage(self):
+        archive, report_path, evidence_path = self.runtime
+        real = json.loads(report_path.read_text())
+        self.assertTrue(real['Results'], 'an OS runtime has package targets')
+        self.assertEqual(json.loads(evidence_path.read_text())['scanners'], ['vuln'])
+        blocking = any(v.get('Severity') in ('HIGH', 'CRITICAL') and v.get('FixedVersion')
+                       for r in real['Results'] for v in r.get('Vulnerabilities') or [])
+        original = self.policy(real, archive=archive, evidence=evidence_path, report_name='runtime.json')
+        self.assertEqual(original.returncode, 1 if blocking else 0, original.stdout)
+        # the same archive, the same evidence, only the Results removed: this must NEVER be green
+        trimmed = {k: v for k, v in real.items() if k != 'Results'}
+        r = self.policy(trimmed, archive=archive, evidence=evidence_path, report_name='runtime-trimmed.json')
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('outside the payload roots', r.stdout)
+        for results in ([], None, [{}]):
+            r = self.policy({**real, 'Results': results}, archive=archive, evidence=evidence_path, report_name='runtime-trimmed.json')
+            self.assertEqual(r.returncode, 1, r.stdout); self.assertNotIn('OK scan policy', r.stdout)
+
+    def test_a_real_secret_only_scan_of_the_runtime_is_not_vulnerability_coverage(self):
+        archive, _, evidence_path = self.runtime
+        name = 'module-scan-secret-' + secrets.token_hex(4); self.owned_containers.append(name)
+        cache = Path(tempfile.mkdtemp(prefix='secret-cache-', dir=self.tmp)); os.chmod(cache, 0o777)
+        r = run('podman', 'run', '--rm', '--name', name, '-v', f'{archive.parent}:/work:ro', '-v', f'{cache}:/cache', '-e', 'TRIVY_CACHE_DIR=/cache',
+                TRIVY, 'image', '--input', '/work/image-1.tar', '--format', 'json', '--scanners', 'secret', '--quiet')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        secret_report = json.loads(r.stdout)
+        self.assertFalse(any(v.get('Vulnerabilities') for v in secret_report.get('Results') or []))
+        # what the secret-only run really left behind: no vulnerability database
+        self.assertFalse((cache / 'db' / 'metadata.json').exists(), 'a secret-only scan downloads no vulnerability database')
+        honest = {'scanners': ['secret'], 'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+                  'trivy_version': secret_report['Trivy']['Version'], 'db': None}
+        (self.tmp / 'secret-evidence.json').write_text(json.dumps(honest))
+        res = self.policy(secret_report, archive=archive, evidence=self.tmp / 'secret-evidence.json', report_name='secret.json')
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn('vulnerability scanner', res.stdout)
+
+    def test_the_workflow_scans_with_scan_image_and_binds_every_report_to_archive_and_evidence(self):
         text = (ROOT / '.github/workflows/prerelease.yml').read_text()
+        self.assertIn('.github/scripts/scan-image "$work" "$n"', text)
         self.assertRegex(text, r'--image-archive')
+        self.assertIn('--scan-evidence', text)
         self.assertIn('scan_policy.py --policy .github/trivy-policy.json "${archives[@]}"', text)
+
+
+class CleanupOwnership(unittest.TestCase):
+    """R6.1: the cleanup of ModuleScan removes exactly what it registered, never a store-wide difference.
+    The real cleanup function runs against a recording tool seam (nothing real is touched) in which an
+    unrelated job has created a NEW builder, container and image while the scan was running."""
+
+    def run_cleanup(self, ns):
+        calls = []
+
+        def recording(*args, **kw):
+            calls.append(list(args))
+            listing = {('buildah', 'containers', '-q'): 'owned-builder\nforeign-new-builder\n',
+                       ('podman', 'images', '-aq', '--no-trunc'): 'owned-image\nforeign-new-image\n',
+                       ('podman', 'ps', '-aq'): 'foreign-new-container\n'}
+            return types.SimpleNamespace(returncode=0, stdout=listing.get(tuple(args), ''), stderr='')
+
+        original = globals()['run']
+        globals()['run'] = recording
+        try:
+            ModuleScan.cleanup.__func__(ns)
+        finally:
+            globals()['run'] = original
+        return calls
+
+    def test_foreign_new_resources_are_never_selected_for_removal(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'owned').mkdir()
+            ns = types.SimpleNamespace(tmp=Path(td) / 'owned', image='localhost/owned-module', owned_builders=['owned-builder'],
+                                       owned_containers=['owned-scanner'], owned_ancestors=['owned-parent'], builder_log=Path(td) / 'none.log')
+            calls = self.run_cleanup(ns)
+        flat = ' '.join(' '.join(c) for c in calls)
+        self.assertNotIn('foreign-new', flat)
+        self.assertIn(['buildah', 'rm', 'owned-builder'], calls)
+        self.assertIn(['podman', 'rm', '-f', '--volumes', 'owned-scanner'], calls)
+        self.assertIn(['podman', 'rmi', '-f', 'localhost/owned-module'], calls)
+        self.assertIn(['podman', 'rmi', 'owned-parent'], calls); self.assertNotIn(['podman', 'rmi', '-f', 'owned-parent'], calls)
+        self.assertFalse([c for c in calls if c[:2] in (['buildah', 'containers'], ['podman', 'images'], ['podman', 'ps'])
+                          or 'prune' in c], 'no store-wide listing or prune drives a removal')
+
+    def test_cleanup_after_a_failed_setup_removes_nothing_that_was_never_registered(self):
+        self.assertEqual(self.run_cleanup(types.SimpleNamespace()), [])
 
 
 if __name__ == '__main__':

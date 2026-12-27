@@ -178,14 +178,15 @@ jobs:
           while read -r image; do
             n=$((n + 1))
             skopeo copy "docker://$image" "docker-archive:$work/image-$n.tar:scan:latest"
-            docker run --rm -v "$work:/work" "$TRIVY_IMAGE" image --input "/work/image-$n.tar" --format json --output "/work/report-$n.json" --scanners vuln --quiet
+            .github/scripts/scan-image "$work" "$n"
           done < <(jq -r '.[]' <<<"$IMAGES")
           [[ "$n" -ge 2 ]] || { echo "expected module and runtime image, got $n" >&2; exit 1; }
           # --image-archive binds every report to the archive that was scanned: a payload image
           # without any detectable package has no Results, which only passes with that identity
           archives=()
           for report in "$work"/report-*.json; do
-            archives+=(--image-archive "$work/image-$(basename "$report" .json | sed 's/^report-//').tar")
+            i="$(basename "$report" .json | sed 's/^report-//')"
+            archives+=(--image-archive "$work/image-$i.tar" --scan-evidence "$work/evidence-$i.json")
           done
           python3 .github/scripts/scan_policy.py --policy .github/trivy-policy.json "${archives[@]}" "$work"/report-*.json
   publish:

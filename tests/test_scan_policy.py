@@ -1,6 +1,9 @@
 """The binding scan policy decides from Trivy reports; negative reports must block."""
 import copy
 import datetime
+import hashlib
+import io
+import tarfile
 import importlib.util
 import json
 import os
@@ -23,22 +26,143 @@ _ids = iter(range(1, 10**6))
 
 def report(*vulns, artifact=None):
     n = artifact or next(_ids)
-    return {'SchemaVersion': 2, 'ArtifactID': 'sha256:%064x' % n, 'ArtifactName': f'fixture-{n}.tar', 'ArtifactType': 'container_image',
+    return {'SchemaVersion': 2, 'Trivy': {'Version': '0.77.0'}, 'ArtifactID': 'sha256:%064x' % n, 'ArtifactName': f'fixture-{n}.tar', 'ArtifactType': 'container_image',
             'Results': [{'Target': 'fixture (alpine 3.99)', 'Class': 'os-pkgs', 'Type': 'alpine', 'Vulnerabilities': list(vulns)}]}
 
 
+def make_archive(path, files=None):
+    """A minimal docker-archive with one layer holding `files` ({name: bytes}); returns the archive path."""
+    files = files if files is not None else {'imageroot/actions/x/10run': b'#!/bin/sh\n'}
+    layer = io.BytesIO()
+    with tarfile.open(fileobj=layer, mode='w') as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name); info.size = len(data); info.mode = 0o644; t.addfile(info, io.BytesIO(data))
+    layer_bytes = layer.getvalue()
+    config = json.dumps({'architecture': 'amd64', 'os': 'linux', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + hashlib.sha256(layer_bytes).hexdigest()]}}).encode()
+    with tarfile.open(path, 'w') as t:
+        for name, data in (('config.json', config), ('layer.tar', layer_bytes),
+                           ('manifest.json', json.dumps([{'Config': 'config.json', 'Layers': ['layer.tar'], 'RepoTags': ['scan:latest']}]).encode())):
+            info = tarfile.TarInfo(name); info.size = len(data); t.addfile(info, io.BytesIO(data))
+    return path
+
+
+def make_evidence(path, archive, version='0.77.0', **override):
+    digest = hashlib.sha256(Path(archive).read_bytes()).hexdigest()
+    evidence = {'scanners': ['vuln'], 'archive_sha256': digest, 'trivy_version': version,
+                'db': {'Version': 2, 'UpdatedAt': '2026-12-27T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}, **override}
+    Path(path).write_text(json.dumps(evidence))
+    return path
+
+
 class ScanPolicy(unittest.TestCase):
-    def run_policy(self, reports, policy=None, today='2026-12-27'):
+    def run_policy(self, reports, policy=None, today='2026-12-27', evidence=None, archive_files=None):
+        """`evidence(i, archive_path) -> path` overrides the default honest evidence of report i."""
         with tempfile.TemporaryDirectory() as tmp:
-            paths = []
+            paths, extra = [], []
             for i, r in enumerate(reports):
                 p = Path(tmp) / f'r{i}.json'; p.write_text(r if isinstance(r, str) else json.dumps(r)); paths.append(str(p))
+                archive = make_archive(Path(tmp) / f'a{i}.tar', archive_files)
+                version = r.get('Trivy', {}).get('Version', '0.77.0') if isinstance(r, dict) else '0.77.0'
+                ev = evidence(i, archive) if evidence else make_evidence(Path(tmp) / f'e{i}.json', archive, version)
+                extra += ['--image-archive', str(archive), '--scan-evidence', str(ev)]
             policy_path = Path(tmp) / 'policy.json'; policy_path.write_text(json.dumps(policy)) if policy else policy_path.write_text(POLICY.read_text())
-            import io, contextlib
-            out = io.StringIO()
+            import io as _io, contextlib
+            out = _io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = scan_policy.main(['--policy', str(policy_path), '--today', today, *paths])
+                code = scan_policy.main(['--policy', str(policy_path), '--today', today, *extra, *paths])
             return code, out.getvalue()
+
+    def test_a_report_needs_evidence_of_the_vulnerability_scan_that_produced_it(self):
+        def ev(**override):
+            return lambda i, archive: make_evidence(Path(archive).parent / f'ev{i}.json', archive, **override)
+        cases = {
+            'secret-only scan': dict(scanners=['secret']),
+            'vuln and secret': dict(scanners=['vuln', 'secret']),
+            'no scanner list': dict(scanners=None),
+            'another archive': dict(archive_sha256='0' * 64),
+            'another trivy version': dict(trivy_version='0.1.0'),
+            'no database': dict(db=None),
+            'database without update date': dict(db={'Version': 2, 'DownloadedAt': '2026-12-27T10:00:00Z'}),
+            'stale database': dict(db={'Version': 2, 'UpdatedAt': '2026-12-01T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}),
+            'database from the future': dict(db={'Version': 2, 'UpdatedAt': '2027-01-20T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}),
+            'database without version': dict(db={'UpdatedAt': '2026-12-27T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}),
+        }
+        self.assertEqual(self.run_policy([report()])[0], 0)
+        for label, override in cases.items():
+            with self.subTest(label):
+                code, out = self.run_policy([report()], evidence=ev(**override))
+                self.assertEqual(code, 1, out); self.assertNotIn('OK scan policy', out)
+        for label, evidence in {'missing file': lambda i, a: Path(a).parent / 'nothing.json', 'not json': lambda i, a: (Path(a).parent / 'bad.json').write_text('x') or Path(a).parent / 'bad.json'}.items():
+            with self.subTest(label):
+                code, out = self.run_policy([report()], evidence=evidence)
+                self.assertEqual(code, 1, out)
+
+    def test_a_bundled_component_trivy_cannot_see_passes_only_as_a_named_expiring_exception(self):
+        files = {'imageroot/a': b'x', 'imageroot/lib/libfoo.so.1': b'\x7fELF\x02\x01\x01\x00'}
+        with tempfile.TemporaryDirectory() as tmp:
+            image_id, diff_ids = scan_policy.archive_identity(make_archive(Path(tmp) / 'a.tar', files))
+        def payload_report():
+            r = report(); del r['Results']
+            r['Metadata'] = {'ImageID': image_id, 'DiffIDs': diff_ids, 'Size': 10, 'Layers': [{'DiffID': d} for d in diff_ids], 'ImageConfig': {'rootfs': {'diff_ids': diff_ids}}}
+            return r
+        entry = {'path': 'imageroot/lib/libfoo.so.1', 'reason': 'Debian library copied out of its package at build time', 'expires': '2027-03-31'}
+        base = {'fail_severities': ['CRITICAL', 'HIGH'], 'ignore_unfixed': True, 'exceptions': []}
+        self.assertEqual(self.run_policy([payload_report()], {**base}, archive_files=files)[0], 1)          # not named: blocked
+        self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [entry]}, archive_files=files)[0], 0)
+        code, out = self.run_policy([payload_report()], {**base, 'payload_exceptions': [entry]}, archive_files=files, today='2027-04-01')
+        self.assertEqual(code, 1); self.assertIn('expired', out)
+        for bad in ({**entry, 'reason': ''}, {**entry, 'expires': 'soon'}, {**entry, 'path': '/imageroot/lib/libfoo.so.1'}, {'reason': 'r', 'expires': '2027-03-31'}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [bad]}, archive_files=files)[0], 1)
+        other = {**entry, 'path': 'imageroot/lib/other.so'}                                             # another path does not cover it
+        self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [other]}, archive_files=files)[0], 1)
+
+    def test_evidence_and_archive_are_mandatory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'r.json'; p.write_text(json.dumps(report()))
+            import io as _io, contextlib
+            for args in ([], ['--image-archive', str(make_archive(Path(tmp) / 'a.tar'))]):
+                out = _io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = scan_policy.main(['--policy', str(POLICY), '--today', '2026-12-27', *args, str(p)])
+                self.assertEqual(code, 1, out.getvalue()); self.assertIn('--scan-evidence', out.getvalue())
+
+    def test_a_report_without_results_needs_a_provably_package_free_payload(self):
+        archive_text = {}
+        def bare(**meta):
+            r = report(); del r['Results']
+            return r
+        # honest report of a package-free payload: identity metadata of the generated archive
+        with tempfile.TemporaryDirectory() as tmp:
+            good = make_archive(Path(tmp) / 'good.tar')
+            image_id, diff_ids = scan_policy.archive_identity(good)
+            def payload_report():
+                r = bare(); r['Metadata'] = {'ImageID': image_id, 'DiffIDs': diff_ids, 'Size': 10, 'Layers': [{'DiffID': d} for d in diff_ids], 'ImageConfig': {'rootfs': {'diff_ids': diff_ids}}}
+                return r
+            self.assertEqual(self.run_policy([payload_report()])[0], 0)
+            cases = {
+                'apk database': {'imageroot/a': b'x', 'lib/apk/db/installed': b'P:x\n'},
+                'dpkg status below payload': {'imageroot/var/lib/dpkg/status': b'x'},
+                'os-release': {'imageroot/a': b'x', 'etc/os-release': b'ID=alpine\n'},
+                'file outside the payload roots': {'imageroot/a': b'x', 'usr/bin/tool': b'x'},
+                'lockfile in the ui': {'ui/package-lock.json': b'{}'},
+                'python requirements': {'imageroot/requirements.txt': b'x==1\n'},
+                'jar archive': {'imageroot/lib/a.jar': b'PK'},
+                'compiled binary': {'imageroot/bin/tool': b'\x7fELF\x02\x01\x01'},
+                'shared object': {'imageroot/lib/x.so': b'x'},
+                'path traversal': {'imageroot/../etc/x': b'x'},
+            }
+            for label, files in cases.items():
+                with self.subTest(label):
+                    # report identity matches the archive the policy gets: the ONLY difference is the payload
+                    arch = make_archive(Path(tmp) / 'case.tar', files)
+                    iid, dids = scan_policy.archive_identity(arch)
+                    r = payload_report(); r['Metadata'].update(ImageID=iid, DiffIDs=dids, Layers=[{'DiffID': d} for d in dids], ImageConfig={'rootfs': {'diff_ids': dids}})
+                    code, out = self.run_policy([r], archive_files=files)
+                    self.assertEqual(code, 1, out); self.assertNotIn('OK scan policy', out)
+            # a layer whose bytes do not hash to the DiffID of the configuration
+            code, out = self.run_policy([payload_report()], archive_files={'imageroot/other': b'changed bytes'})
+            self.assertEqual(code, 1, out)
 
     def test_clean_and_unfixed_findings_pass(self):
         self.assertEqual(self.run_policy([report()])[0], 0)

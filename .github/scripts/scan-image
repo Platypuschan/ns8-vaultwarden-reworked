@@ -1,0 +1,35 @@
+#!/bin/bash
+#
+# Scan one docker-archive with the pinned Trivy and write the report AND the evidence of what ran.
+#
+#   scan-image WORKDIR N      scans WORKDIR/image-N.tar -> WORKDIR/report-N.json, WORKDIR/evidence-N.json
+#
+# The vulnerability scanner is the only scanner; its database is downloaded into a cache that belongs to
+# this run, so the evidence can carry the metadata of the database that was really used. scan_policy.py
+# refuses a report whose evidence is missing, names another scanner or archive, or has no current database.
+#
+# Environment: TRIVY_IMAGE (required, pinned by digest), CONTAINER_ENGINE (docker|podman, default docker),
+# SCAN_CONTAINER_NAME (optional name of the scanner container, so a caller can remove exactly that one)
+set -Eeuo pipefail
+work="${1:?work directory}"; n="${2:?index}"
+: "${TRIVY_IMAGE:?TRIVY_IMAGE is not set}"
+engine="${CONTAINER_ENGINE:-docker}"
+archive="$work/image-$n.tar"
+[[ -s "$archive" ]] || { echo "scan-image: $archive is missing" >&2; exit 1; }
+cache="$(mktemp -d)"; chmod 777 "$cache"
+trap 'rm -rf "$cache"' EXIT
+SCANNERS=vuln
+name=(); [[ -z "${SCAN_CONTAINER_NAME:-}" ]] || name=(--name "$SCAN_CONTAINER_NAME")
+"$engine" run --rm "${name[@]}" -v "$work:/work" -v "$cache:/cache" -e TRIVY_CACHE_DIR=/cache "$TRIVY_IMAGE" \
+    image --input "/work/image-$n.tar" --format json --output "/work/report-$n.json" --scanners "$SCANNERS" --quiet
+[[ -s "$work/report-$n.json" ]] || { echo "scan-image: Trivy wrote no report" >&2; exit 1; }
+[[ -s "$cache/db/metadata.json" ]] || { echo "scan-image: no vulnerability database metadata after the scan" >&2; exit 1; }
+SCANNERS="$SCANNERS" python3 -I - "$archive" "$work/report-$n.json" "$cache/db/metadata.json" "$work/evidence-$n.json" <<'PY'
+import hashlib, json, os, sys
+archive, report, dbmeta, out = sys.argv[1:]
+with open(archive, 'rb') as fh:
+    digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+evidence = {'scanners': os.environ['SCANNERS'].split(','), 'archive_sha256': digest,
+            'trivy_version': json.load(open(report)).get('Trivy', {}).get('Version'), 'db': json.load(open(dbmeta))}
+json.dump(evidence, open(out, 'w'), indent=1)
+PY
