@@ -5,8 +5,9 @@
 #   scan-image WORKDIR N      scans WORKDIR/image-N.tar -> WORKDIR/report-N.json, WORKDIR/evidence-N.json
 #
 # The vulnerability scanner is the only scanner; its database is downloaded into a cache that belongs to
-# this run, so the evidence can carry the metadata of the database that was really used. scan_policy.py
-# refuses a report whose evidence is missing, names another scanner or archive, or has no current database.
+# this run, so the evidence can carry the metadata of the database that was really used. The evidence binds
+# the archive AND the sha256 of the unchanged report bytes. scan_policy.py refuses a report whose evidence is
+# missing, names another scanner, archive or report, or has no current database.
 #
 # Environment: TRIVY_IMAGE (required, pinned by digest), CONTAINER_ENGINE (docker|podman, default docker),
 # SCAN_CONTAINER_NAME (optional name of the scanner container, so a caller can remove exactly that one)
@@ -29,7 +30,11 @@ import hashlib, json, os, sys
 archive, report, dbmeta, out = sys.argv[1:]
 with open(archive, 'rb') as fh:
     digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+with open(report, 'rb') as fh:
+    report_bytes = fh.read()
+# the evidence binds the archive AND the exact bytes of the report this run produced
 evidence = {'scanners': os.environ['SCANNERS'].split(','), 'archive_sha256': digest,
-            'trivy_version': json.load(open(report)).get('Trivy', {}).get('Version'), 'db': json.load(open(dbmeta))}
+            'report_sha256': hashlib.sha256(report_bytes).hexdigest(),
+            'trivy_version': json.loads(report_bytes).get('Trivy', {}).get('Version'), 'db': json.load(open(dbmeta))}
 json.dump(evidence, open(out, 'w'), indent=1)
 PY

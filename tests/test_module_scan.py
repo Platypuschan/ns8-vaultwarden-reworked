@@ -139,11 +139,16 @@ class ModuleScan(unittest.TestCase):
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def policy(self, report, archive='default', evidence='default', extra=(), report_name='candidate.json'):
+    def policy(self, report, archive='default', evidence='default', extra=(), report_name='candidate.json', bind=True):
+        """`bind`: the evidence names the bytes of THIS report, i.e. what an honest producer would have written for
+        it - so the check under test is the one named by the case. bind=False hands over the evidence as it is."""
         path = self.tmp / report_name; path.write_text(json.dumps(report))
         args = ['python3', '-I', str(SCRIPT), '--policy', str(POLICY)]
         archive = self.archive if archive == 'default' else archive
         evidence = self.evidence_path if evidence == 'default' else evidence
+        if bind and evidence is not None:
+            bound = json.loads(Path(evidence).read_text()); bound['report_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            evidence = self.tmp / ('bound-' + report_name); evidence.write_text(json.dumps(bound))
         if archive is not None: args += ['--image-archive', str(archive)]
         if evidence is not None: args += ['--scan-evidence', str(evidence)]
         return run(*args, *extra, str(path))
@@ -161,6 +166,55 @@ class ModuleScan(unittest.TestCase):
         self.assertEqual(evidence['trivy_version'], '0.77.0')
         self.assertEqual(evidence['archive_sha256'], hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertTrue(evidence['db']['UpdatedAt'] and evidence['db']['DownloadedAt'] and evidence['db']['Version'])
+
+    # ---- R5.3: the evidence binds the report bytes that were produced -------------------------------
+    def test_scan_image_binds_the_unchanged_report_bytes_in_the_evidence(self):
+        evidence = json.loads(self.evidence_path.read_text())
+        self.assertEqual(evidence['report_sha256'], hashlib.sha256(self.report_path.read_bytes()).hexdigest())
+        r = run('python3', '-I', str(SCRIPT), '--policy', str(POLICY), '--image-archive', str(self.archive),
+                '--scan-evidence', str(self.evidence_path), str(self.report_path))        # the producer's own files, unchanged
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_real_report_of_another_scan_does_not_pair_with_this_evidence(self):
+        archive, report_path, evidence_path = self.runtime
+        real = json.loads(report_path.read_text())
+        # 1. the producer's own runtime files, unchanged: decided by the findings only
+        r = run('python3', '-I', str(SCRIPT), '--policy', str(POLICY), '--image-archive', str(archive), '--scan-evidence', str(evidence_path), str(report_path))
+        blocking = any(v.get('Severity') in ('HIGH', 'CRITICAL') and v.get('FixedVersion') for x in real['Results'] for v in x.get('Vulnerabilities') or [])
+        self.assertEqual(r.returncode, 1 if blocking else 0, r.stdout)
+        # 2. the findings removed from the real report, everything else kept, evidence as the producer wrote it
+        no_findings = {**real, 'Results': [{k: v for k, v in x.items() if k != 'Vulnerabilities'} for x in real['Results']]}
+        r = self.policy(no_findings, archive=archive, evidence=evidence_path, report_name='no-findings.json', bind=False)
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('report_sha256', r.stdout)
+        # 3. a real secret-only scan of the same runtime next to the real vulnerability evidence
+        secret = self.real_secret_report(archive)
+        r = self.policy(secret, archive=archive, evidence=evidence_path, report_name='secret-real.json', bind=False)
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('report_sha256', r.stdout); self.assertNotIn('OK scan policy', r.stdout)
+        # 4. a real report of a foreign image next to this archive's evidence
+        r = self.policy(self.data, archive=archive, evidence=evidence_path, report_name='foreign.json', bind=False)
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertNotIn('OK scan policy', r.stdout)
+
+    def test_results_do_not_excuse_a_foreign_report_identity(self):
+        archive, report_path, evidence_path = self.runtime
+        real = json.loads(report_path.read_text())
+        foreign_id = {**real, 'Metadata': {**real['Metadata'], 'ImageID': self.data['Metadata']['ImageID']}}
+        r = self.policy(foreign_id, archive=archive, evidence=evidence_path, report_name='foreign-id.json')     # evidence bound: only the identity is wrong
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('not of the scanned archive', r.stdout)
+        foreign_layers = {**real, 'Metadata': {**real['Metadata'], 'DiffIDs': ['sha256:' + '3' * 64]}}
+        r = self.policy(foreign_layers, archive=archive, evidence=evidence_path, report_name='foreign-layers.json')
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('not of the scanned archive', r.stdout)
+        # the real foreign report with the runtime's targets added
+        grafted = {**self.data, 'Results': real['Results']}
+        r = self.policy(grafted, archive=archive, evidence=evidence_path, report_name='grafted.json')
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('not of the scanned archive', r.stdout)
+
+    def real_secret_report(self, archive):
+        name = 'module-scan-secret-' + secrets.token_hex(4); self.owned_containers.append(name)
+        cache = Path(tempfile.mkdtemp(prefix='secret-cache-', dir=self.tmp)); os.chmod(cache, 0o777)
+        r = run('podman', 'run', '--rm', '--name', name, '-v', f'{archive.parent}:/work:ro', '-v', f'{cache}:/cache', '-e', 'TRIVY_CACHE_DIR=/cache',
+                TRIVY, 'image', '--input', '/work/image-1.tar', '--format', 'json', '--scanners', 'secret', '--quiet')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
 
     def test_the_actual_scan_of_the_actual_module_passes_with_archive_and_evidence(self):
         r = self.policy(self.data)

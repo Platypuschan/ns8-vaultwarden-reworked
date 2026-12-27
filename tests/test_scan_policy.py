@@ -46,24 +46,33 @@ def make_archive(path, files=None):
     return path
 
 
-def make_evidence(path, archive, version='0.77.0', **override):
+def identity_metadata(archive):
+    image_id, diff_ids = scan_policy.archive_identity(archive)
+    return {'ImageID': image_id, 'DiffIDs': diff_ids, 'Size': 10, 'Layers': [{'DiffID': d} for d in diff_ids], 'ImageConfig': {'rootfs': {'diff_ids': diff_ids}}}
+
+
+def make_evidence(path, archive, version='0.77.0', report_file=None, **override):
     digest = hashlib.sha256(Path(archive).read_bytes()).hexdigest()
-    evidence = {'scanners': ['vuln'], 'archive_sha256': digest, 'trivy_version': version,
+    report_digest = hashlib.sha256(Path(report_file).read_bytes()).hexdigest() if report_file else None
+    evidence = {'scanners': ['vuln'], 'archive_sha256': digest, 'report_sha256': report_digest, 'trivy_version': version,
                 'db': {'Version': 2, 'UpdatedAt': '2026-12-27T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}, **override}
     Path(path).write_text(json.dumps(evidence))
     return path
 
 
 class ScanPolicy(unittest.TestCase):
-    def run_policy(self, reports, policy=None, today='2026-12-27', evidence=None, archive_files=None):
-        """`evidence(i, archive_path) -> path` overrides the default honest evidence of report i."""
+    def run_policy(self, reports, policy=None, today='2026-12-27', evidence=None, archive_files=None, identity=True):
+        """`evidence(i, archive_path) -> path` overrides the default honest evidence of report i. An honest
+        producer wrote the report: its evidence binds the report bytes and (``identity``) its Metadata names the archive."""
         with tempfile.TemporaryDirectory() as tmp:
             paths, extra = [], []
             for i, r in enumerate(reports):
-                p = Path(tmp) / f'r{i}.json'; p.write_text(r if isinstance(r, str) else json.dumps(r)); paths.append(str(p))
                 archive = make_archive(Path(tmp) / f'a{i}.tar', archive_files)
+                if identity and isinstance(r, dict) and 'Metadata' not in r:
+                    r = {**r, 'Metadata': identity_metadata(archive)}
+                p = Path(tmp) / f'r{i}.json'; p.write_text(r if isinstance(r, str) else json.dumps(r)); paths.append(str(p))
                 version = r.get('Trivy', {}).get('Version', '0.77.0') if isinstance(r, dict) else '0.77.0'
-                ev = evidence(i, archive) if evidence else make_evidence(Path(tmp) / f'e{i}.json', archive, version)
+                ev = evidence(i, archive) if evidence else make_evidence(Path(tmp) / f'e{i}.json', archive, version, report_file=p)
                 extra += ['--image-archive', str(archive), '--scan-evidence', str(ev)]
             policy_path = Path(tmp) / 'policy.json'; policy_path.write_text(json.dumps(policy)) if policy else policy_path.write_text(POLICY.read_text())
             import io as _io, contextlib
@@ -74,13 +83,16 @@ class ScanPolicy(unittest.TestCase):
 
     def test_a_report_needs_evidence_of_the_vulnerability_scan_that_produced_it(self):
         def ev(**override):
-            return lambda i, archive: make_evidence(Path(archive).parent / f'ev{i}.json', archive, **override)
+            return lambda i, archive: make_evidence(Path(archive).parent / f'ev{i}.json', archive, report_file=Path(archive).parent / f'r{i}.json', **override)
         cases = {
             'secret-only scan': dict(scanners=['secret']),
             'vuln and secret': dict(scanners=['vuln', 'secret']),
             'no scanner list': dict(scanners=None),
             'another archive': dict(archive_sha256='0' * 64),
             'another trivy version': dict(trivy_version='0.1.0'),
+            'no report binding': dict(report_sha256=None),
+            'report binding of another report': dict(report_sha256='0' * 64),
+            'report binding not a digest': dict(report_sha256='abc'),
             'no database': dict(db=None),
             'database without update date': dict(db={'Version': 2, 'DownloadedAt': '2026-12-27T10:00:00Z'}),
             'stale database': dict(db={'Version': 2, 'UpdatedAt': '2026-12-01T06:00:00Z', 'DownloadedAt': '2026-12-27T10:00:00Z'}),
@@ -96,6 +108,50 @@ class ScanPolicy(unittest.TestCase):
             with self.subTest(label):
                 code, out = self.run_policy([report()], evidence=evidence)
                 self.assertEqual(code, 1, out)
+
+    def test_evidence_binds_the_exact_report_bytes_and_every_report_names_the_scanned_archive(self):
+        """R5.3: a report of another scan (secret-only, findings removed, whitespace-changed) does not pair with
+        the evidence of this scan, and results never excuse a foreign Metadata identity."""
+        honest = report(vuln(severity='LOW'))
+        def paired(mutate):
+            def ev(i, archive):
+                d = Path(archive).parent
+                original = d / 'original.json'; original.write_text(json.dumps({**honest, 'Metadata': identity_metadata(archive)}))
+                return make_evidence(d / 'ev.json', archive, report_file=original)    # the evidence of the ORIGINAL report
+            return ev
+        # the findings removed from the very report the evidence belongs to
+        stripped = {**honest, 'Results': [{k: v for k, v in honest['Results'][0].items() if k != 'Vulnerabilities'}]}
+        secret = {**honest, 'Results': [{'Target': 'secrets', 'Class': 'secret'}]}
+        for label, changed in {'findings removed': stripped, 'another scan (secret-only)': secret}.items():
+            with self.subTest(label):
+                code, out = self.run_policy([changed], evidence=paired(None))
+                self.assertEqual(code, 1, out); self.assertIn('report_sha256', out); self.assertNotIn('OK scan policy', out)
+        with self.subTest('unchanged report'):
+            self.assertEqual(self.run_policy([honest], evidence=paired(None))[0], 0)
+        with self.subTest('only whitespace changed'):
+            def ev(i, archive):
+                d = Path(archive).parent; r = json.loads((d / f'r{i}.json').read_text())
+                (d / f'r{i}.json').write_text(json.dumps(r, indent=1))
+                return make_evidence(d / 'ev.json', archive, report_file=d / f'r{i}.json')
+            self.assertEqual(self.run_policy([honest], evidence=ev)[0], 0)      # bound AFTER writing: passes
+            def ev2(i, archive):
+                d = Path(archive).parent; make_evidence(d / 'ev.json', archive, report_file=d / f'r{i}.json')
+                (d / f'r{i}.json').write_text(json.dumps(json.loads((d / f'r{i}.json').read_text()), indent=1))
+                return d / 'ev.json'
+            code, out = self.run_policy([honest], evidence=ev2); self.assertEqual(code, 1, out)
+        # results do not excuse a foreign identity
+        for label, meta in {'foreign image id': lambda a: {**identity_metadata(a), 'ImageID': 'sha256:' + '1' * 64},
+                            'foreign layers': lambda a: {**identity_metadata(a), 'DiffIDs': ['sha256:' + '2' * 64]},
+                            'no metadata': lambda a: None}.items():
+            with self.subTest(label):
+                def ev(i, archive, meta=meta):
+                    d = Path(archive).parent; r = json.loads((d / f'r{i}.json').read_text())
+                    m = meta(archive)
+                    r.pop('Metadata', None); r.update({'Metadata': m} if m else {})
+                    (d / f'r{i}.json').write_text(json.dumps(r))
+                    return make_evidence(d / 'ev.json', archive, report_file=d / f'r{i}.json')   # evidence honestly bound to this very report
+                code, out = self.run_policy([honest], evidence=ev, identity=False if label == 'no metadata' else True)
+                self.assertEqual(code, 1, out); self.assertIn('not of the scanned archive', out)
 
     def test_a_bundled_component_trivy_cannot_see_passes_only_as_a_named_expiring_exception(self):
         files = {'imageroot/a': b'x', 'imageroot/lib/libfoo.so.1': b'\x7fELF\x02\x01\x01\x00'}

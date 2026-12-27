@@ -15,7 +15,10 @@ run (``--scan-evidence``, written by ``scan-image``: scanner list, archive sha25
 metadata of the vulnerability database the scan downloaded). The report alone cannot prove vulnerability
 coverage - a secret-only scan of an OS image and a vulnerability scan without findings look the same - so a
 report passes only when the evidence names exactly the ``vuln`` scanner, carries the digest of THIS archive,
-the report's Trivy version and a database that is no older than 14 days.
+the sha256 of the unchanged bytes of THIS report (so a report of another scan, a secret-only report or one with
+findings removed does not pair with it), the report's Trivy version and a database that is no older than 14 days.
+The report's Metadata must also name THIS archive (ImageID, DiffIDs, layers), with or without results. This
+binds a report to the run that made it; it does not protect against a job that may write all of its inputs.
 
 A payload image without any detectable package (the scratch NS8 module: only files) legitimately yields
 a Trivy report WITHOUT results. That is accepted only when the archive itself proves the payload is
@@ -172,7 +175,7 @@ def payload_problems(archive, allowed_binaries=()):
     return problems[:20]
 
 
-def evidence_problems(path, report, archive, today):
+def evidence_problems(path, report, report_bytes, archive, today):
     """The scan evidence written by scan-image names this scan: vuln scanner, this archive, this Trivy, a current database."""
     try:
         evidence = json.load(open(path))
@@ -190,6 +193,11 @@ def evidence_problems(path, report, archive, today):
         return problems + [f'the archive cannot be read ({exc})']
     if evidence.get('archive_sha256') != digest:
         problems.append('the scan evidence belongs to another archive')
+    report_digest = evidence.get('report_sha256')
+    if not isinstance(report_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', report_digest):
+        problems.append('the scan evidence does not bind the report bytes (report_sha256)')
+    elif report_digest != hashlib.sha256(report_bytes).hexdigest():
+        problems.append('the report is not the one this scan produced (report_sha256 differs): changed, trimmed or paired with another scan')
     version = (report.get('Trivy') or {}).get('Version')
     if not isinstance(version, str) or not version or evidence.get('trivy_version') != version:
         problems.append('the scan evidence and the report name different Trivy versions')
@@ -210,10 +218,11 @@ def evidence_problems(path, report, archive, today):
     return problems
 
 
-def identity_problems(report, archive, allowed_binaries=()):
-    """Evidence that Trivy really processed THIS archive's layers, for a report without results."""
+def identity_problems(report, archive, allowed_binaries=(), payload=True):
+    """Evidence that Trivy really processed THIS archive's layers. Required for EVERY report, with or without
+    results; the package-free payload proof is added only for a report without results (``payload``)."""
     if archive is None:
-        return ['no result and no --image-archive binding it to the scanned image']
+        return ['no --image-archive binding the report to the scanned image']
     try:
         image_id, diff_ids = archive_identity(archive)
     except ValueError as exc:
@@ -236,7 +245,8 @@ def identity_problems(report, archive, allowed_binaries=()):
         problems.append('Metadata.Size is not positive')
     if not isinstance((report.get('Trivy') or {}).get('Version'), str) or not report['Trivy']['Version']:
         problems.append('the report names no Trivy version')
-    problems += payload_problems(archive, allowed_binaries)
+    if payload:
+        problems += payload_problems(archive, allowed_binaries)
     return problems
 
 
@@ -252,6 +262,8 @@ def report_problems(report, archive=None, allowed_binaries=()):
     if not isinstance(artifact_id, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact_id):
         problems.append('ArtifactID is missing or not a sha256 digest')
     results = report.get('Results')
+    if results:    # results do not excuse the identity: a foreign report must not pass because it names some target
+        problems += [f'the report is not of the scanned archive: {p}' for p in identity_problems(report, archive, allowed_binaries, payload=False)]
     if 'Results' not in report or results is None or results == []:
         # a payload without any detectable package: acceptable only with the proven archive identity
         found = identity_problems(report, archive, allowed_binaries)
@@ -312,12 +324,13 @@ def main(argv=None):
     seen = {}
     for path, archive, evidence in zip(a.reports, a.image_archive, a.scan_evidence):
         try:
-            report = json.load(open(path))
+            report_bytes = open(path, 'rb').read()
+            report = json.loads(report_bytes)
         except (OSError, ValueError) as exc:
             errors.append(f'{path}: report unreadable ({exc})'); continue
         if not isinstance(report, dict) or report.get('SchemaVersion') is None:
             errors.append(f'{path}: not a Trivy report'); continue
-        problems = report_problems(report, archive, policy['_payload_exceptions']) + evidence_problems(evidence, report, archive, today)
+        problems = report_problems(report, archive, policy['_payload_exceptions']) + evidence_problems(evidence, report, report_bytes, archive, today)
         if problems:
             errors += [f'{path}: invalid scan evidence: {p}' for p in problems]
             continue
