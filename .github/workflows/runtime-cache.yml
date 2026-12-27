@@ -1,0 +1,55 @@
+name: Rebuild the pinned server runtime
+# Renovate changes the base images of prototype/vaultwarden/Containerfile; that
+# changes the recipe hash and the pinned runtime no longer matches. This workflow
+# builds the runtime for the branch, publishes it, pins the new digest in
+# runtime-cache.json and the Containerfile of the module, and starts the tests.
+on:
+  push:
+    branches: ['renovate/**']
+    paths: ['prototype/vaultwarden/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  packages: write
+  actions: write
+concurrency:
+  group: runtime-cache-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    if: ${{ github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y podman skopeo
+      - name: Build, publish and pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          recipe="$(bash .github/scripts/runtime-tag)"
+          if [[ "$recipe" == "$(jq -r .recipe runtime-cache.json)" ]]; then
+            echo "The pinned runtime already matches $recipe"; exit 0
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vaultwarden-reworked-server:$recipe"
+          podman build --layers -t "$image" -f prototype/vaultwarden/Containerfile prototype/vaultwarden
+          podman run --rm --entrypoint /vaultwarden "$image" --version
+          printf '%s' "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push "$image"
+          digest="$(skopeo inspect "docker://$image" --format '{{.Digest}}')"
+          [[ "$digest" == sha256:* ]] || exit 66
+          old="$(jq -r .image runtime-cache.json | sed 's/.*@//')"
+          jq --arg recipe "$recipe" --arg image "${image%:*}@$digest" \
+             --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --arg sha "$GITHUB_SHA" \
+             '.recipe=$recipe | .image=$image | .build_run=$run | .source_commit=$sha' runtime-cache.json > runtime-cache.json.new
+          mv runtime-cache.json.new runtime-cache.json
+          sed -i "s#$old#$digest#" Containerfile
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "build(runtime): pin the rebuilt server runtime ($recipe)"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          # Pushes made with the workflow token start no workflows: run the checks explicitly
+          for workflow in prototype.yml prerelease.yml; do
+            gh workflow run "$workflow" --ref "$GITHUB_REF_NAME" || true
+          done
