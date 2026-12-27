@@ -1,0 +1,81 @@
+#!/bin/bash
+#
+# Promote a tested candidate to an immutable release version.
+#
+# Order is part of the contract:
+#   1. validate every input and every gate without touching the network
+#   2. read the state of the registry and GitHub (no writes)
+#   3. decide: every destination is absent (write), already the same digest (skip, so a
+#      partly finished run can be repeated) or another digest (deny, nothing is written)
+#   4. write only what is missing and verify each write
+#
+# Environment:
+#   SOURCE_MODULE   candidate module image reference (tag or digest)
+#   DEST_MODULE     version tag to publish for it
+#   SOURCE_RUNTIME  runtime image reference (digest or candidate tag)
+#   DEST_RUNTIME    version tag to publish for the runtime
+#   VERSION, STABLE true|false (stable <=> version without suffix)
+#   QEMU_RESULT, SCAN_RESULT   result of the native tests and of the scan policy, must be "success"
+#   NOTES_FILE, RELEASE_TITLE, RELEASE_TARGET   for the GitHub release
+#   REGISTRY_TLS_VERIFY=false  only for tests against a local plain-HTTP registry
+set -Eeuo pipefail
+
+fail() { echo "promotion denied: $*" >&2; exit 1; }
+
+# ---- 1. validation, no I/O ------------------------------------------------------------
+for name in SOURCE_MODULE DEST_MODULE SOURCE_RUNTIME DEST_RUNTIME VERSION STABLE; do
+    [[ -n "${!name:-}" ]] || fail "$name is not set"
+done
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "$VERSION is not a release version"
+[[ "$STABLE" == true || "$STABLE" == false ]] || fail "stable must be true or false, not '$STABLE'"
+# The NS8 catalog treats a version without suffix as stable and any suffix as testing
+if [[ "$STABLE" == true && "$VERSION" == *-* ]]; then fail "a stable release needs a version without suffix, not $VERSION"; fi
+if [[ "$STABLE" == false && "$VERSION" != *-* ]]; then fail "version $VERSION has no suffix and must be released as stable"; fi
+[[ "${QEMU_RESULT:-}" == success ]] || fail "the native tests did not succeed (result: '${QEMU_RESULT:-unset}')"
+[[ "${SCAN_RESULT:-}" == success ]] || fail "the scan policy did not pass (result: '${SCAN_RESULT:-unset}')"
+[[ "$DEST_MODULE" == *":$VERSION" && "$DEST_RUNTIME" == *":$VERSION" ]] || fail "destinations must be version tags of $VERSION"
+
+tls=()
+if [[ "${REGISTRY_TLS_VERIFY:-true}" == false ]]; then tls=(--tls-verify=false); fi
+
+# ---- 2. read state, no writes ----------------------------------------------------------
+digest_of() { skopeo inspect "${tls[@]}" "docker://$1" --format '{{.Digest}}'; }
+
+# absent | same | different (any other error stops the run)
+state_of() {
+    local reference="$1" expected="$2" error found
+    error="$(mktemp)"
+    if found="$(skopeo inspect "${tls[@]}" "docker://$reference" --format '{{.Digest}}' 2>"$error")"; then
+        rm -f "$error"
+        [[ "$found" == "$expected" ]] && echo same || echo different
+    elif grep -qiE 'manifest unknown|name unknown|not found' "$error"; then
+        rm -f "$error"; echo absent
+    else
+        cat "$error" >&2; rm -f "$error"
+        fail "cannot read $reference"
+    fi
+}
+
+module_digest="$(digest_of "$SOURCE_MODULE")" || fail "the candidate $SOURCE_MODULE cannot be read"
+runtime_digest="$(digest_of "$SOURCE_RUNTIME")" || fail "the runtime $SOURCE_RUNTIME cannot be read"
+[[ "$module_digest" == sha256:* && "$runtime_digest" == sha256:* ]] || fail "unexpected digests"
+module_state="$(state_of "$DEST_MODULE" "$module_digest")"
+runtime_state="$(state_of "$DEST_RUNTIME" "$runtime_digest")"
+if [[ "$module_state" == different ]]; then fail "$DEST_MODULE exists with another digest than the tested candidate; existing versions are immutable"; fi
+if [[ "$runtime_state" == different ]]; then fail "$DEST_RUNTIME exists with another digest than the tested runtime; existing versions are immutable"; fi
+if gh release view "$VERSION" >/dev/null 2>&1; then release_state=present; else release_state=absent; fi
+
+# ---- 3./4. write what is missing ------------------------------------------------------
+copy_checked() {
+    local source="$1" destination="$2" digest="$3"
+    skopeo copy "${tls[@]}" --preserve-digests "docker://$source" "docker://$destination"
+    [[ "$(digest_of "$destination")" == "$digest" ]] || fail "$destination does not carry $digest after the copy"
+}
+if [[ "$module_state" == absent ]]; then copy_checked "$SOURCE_MODULE" "$DEST_MODULE" "$module_digest"; else echo "$DEST_MODULE is already published ($module_digest)"; fi
+if [[ "$runtime_state" == absent ]]; then copy_checked "$SOURCE_RUNTIME" "$DEST_RUNTIME" "$runtime_digest"; else echo "$DEST_RUNTIME is already published ($runtime_digest)"; fi
+if [[ "$release_state" == absent ]]; then
+    if [[ "$STABLE" == true ]]; then flag=--latest; else flag=--prerelease; fi
+    gh release create "$VERSION" --target "${RELEASE_TARGET:?}" "$flag" --title "${RELEASE_TITLE:?}" --notes-file "${NOTES_FILE:?}"
+else
+    echo "GitHub release $VERSION already exists"
+fi

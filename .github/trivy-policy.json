@@ -1,0 +1,6 @@
+{
+  "description": "Binding promotion policy. A fixable CRITICAL or HIGH finding in the module or runtime image blocks the promotion. Unfixed findings are reported by the SARIF scan but do not block. Exceptions need id, reason and an expiry date.",
+  "fail_severities": ["CRITICAL", "HIGH"],
+  "ignore_unfixed": true,
+  "exceptions": []
+}

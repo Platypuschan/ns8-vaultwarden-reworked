@@ -133,7 +133,7 @@ class PrereleaseBootstrap(unittest.TestCase):
         self.assertFalse(qemu['strategy']['fail-fast'])
         self.assertEqual(qemu['needs'], 'build')
         self.assertEqual(workflow['jobs']['publish']['needs'], [
-            'build', 'protocol', 'admin-browser', 'qemu'])
+            'build', 'protocol', 'admin-browser', 'qemu', 'scan-policy'])
         self.assertNotIn('continue-on-error', qemu)
         for leg in qemu['strategy']['matrix']['include']:
             with self.subTest(distro=leg['distro']):
