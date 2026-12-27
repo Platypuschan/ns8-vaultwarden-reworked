@@ -9,12 +9,20 @@ it never covers a finding after it expires, and a malformed exception makes the 
 An empty or unreadable report, one that does not name the scanned artifact, or one without any scanned
 target (an empty result entry is not a target), fails; two reports of the same image count once and fail: "no findings" must
 mean "scanned", not "not scanned". Exit status 0 only when every report passes.
+
+A payload image without any detectable package (the scratch NS8 module: only files) legitimately yields
+a Trivy report WITHOUT results. That is accepted for a report only when ``--image-archive`` binds it to the
+docker-archive that was scanned: the report's ImageID must be the sha256 of that archive's image
+configuration, its DiffIDs / Layers / rootfs must equal the archive's layers, and Metadata.Size must be
+positive. No other report without results passes, and ``Results: [{}]`` never does.
 """
 import argparse
 import datetime
 import json
+import hashlib
 import re
 import sys
+import tarfile
 
 
 def load_policy(path, today):
@@ -39,7 +47,58 @@ def load_policy(path, today):
     return policy, exceptions, errors
 
 
-def report_problems(report):
+SHA = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+def archive_identity(path):
+    """(ImageID, layer DiffIDs) of a docker-archive, from the archive itself; raises ValueError."""
+    try:
+        with tarfile.open(path) as tar:
+            manifest = json.load(tar.extractfile('manifest.json'))
+            if not isinstance(manifest, list) or len(manifest) != 1:
+                raise ValueError('the archive must hold exactly one image')
+            config_bytes = tar.extractfile(manifest[0]['Config']).read()
+    except (OSError, KeyError, TypeError, AttributeError, tarfile.TarError, json.JSONDecodeError) as exc:
+        raise ValueError(f'image archive unreadable ({type(exc).__name__})')
+    try:
+        diff_ids = json.loads(config_bytes)['rootfs']['diff_ids']
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError('the archive configuration names no layers')
+    if not isinstance(diff_ids, list) or not diff_ids or not all(isinstance(d, str) and SHA.fullmatch(d) for d in diff_ids):
+        raise ValueError('the archive holds no layer')
+    return 'sha256:' + hashlib.sha256(config_bytes).hexdigest(), diff_ids
+
+
+def identity_problems(report, archive):
+    """Evidence that Trivy really processed THIS archive's layers, for a report without results."""
+    if archive is None:
+        return ['no result and no --image-archive binding it to the scanned image']
+    try:
+        image_id, diff_ids = archive_identity(archive)
+    except ValueError as exc:
+        return [str(exc)]
+    meta = report.get('Metadata')
+    if not isinstance(meta, dict):
+        return ['the report has no Metadata']
+    problems = []
+    if meta.get('ImageID') != image_id:
+        problems.append('Metadata.ImageID is not the image configuration digest of the scanned archive')
+    if meta.get('DiffIDs') != diff_ids:
+        problems.append('Metadata.DiffIDs are not the layers of the scanned archive')
+    layers = meta.get('Layers')
+    if not isinstance(layers, list) or [l.get('DiffID') if isinstance(l, dict) else None for l in layers] != diff_ids:
+        problems.append('Metadata.Layers are not the layers of the scanned archive')
+    rootfs = ((meta.get('ImageConfig') or {}).get('rootfs') or {}).get('diff_ids') if isinstance(meta.get('ImageConfig'), dict) else None
+    if rootfs != diff_ids:
+        problems.append('Metadata.ImageConfig.rootfs does not match the scanned archive')
+    if not isinstance(meta.get('Size'), int) or isinstance(meta.get('Size'), bool) or meta['Size'] <= 0:
+        problems.append('Metadata.Size is not positive')
+    if not isinstance((report.get('Trivy') or {}).get('Version'), str) or not report['Trivy']['Version']:
+        problems.append('the report names no Trivy version')
+    return problems
+
+
+def report_problems(report, archive=None):
     """A report is evidence of a scan only if it names the scanned artifact and every result names the
     scanned target and its class. An empty entry, such as ``{"Results": [{}]}``, is not a scan."""
     problems = []
@@ -51,7 +110,12 @@ def report_problems(report):
     if not isinstance(artifact_id, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact_id):
         problems.append('ArtifactID is missing or not a sha256 digest')
     results = report.get('Results')
-    if not isinstance(results, list) or not results:
+    if 'Results' not in report or results is None or results == []:
+        # a payload without any detectable package: acceptable only with the proven archive identity
+        found = identity_problems(report, archive)
+        problems += [f'the report contains no scanned target: {p}' for p in found]
+        return problems
+    if not isinstance(results, list):
         problems.append('the report contains no scanned target')
         return problems
     for index, result in enumerate(results):
@@ -69,6 +133,8 @@ def report_problems(report):
 
 def evaluate(report, policy, exceptions):
     blocking, scanned = [], 0
+    if not report.get('Results'):
+        scanned = 1    # accepted by report_problems only with the archive-bound image identity
     for result in report.get('Results') or []:
         if not isinstance(result, dict) or not result.get('Target') or not result.get('Class'):
             continue
@@ -89,19 +155,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--policy', required=True)
     ap.add_argument('--today', help='ISO date (tests)')
+    ap.add_argument('--image-archive', action='append', default=[],
+                    help='docker-archive that was scanned; repeat once per report, in the same order')
     ap.add_argument('reports', nargs='+')
     a = ap.parse_args(argv)
     today = datetime.date.fromisoformat(a.today) if a.today else datetime.date.today()
     policy, exceptions, errors = load_policy(a.policy, today)
+    if a.image_archive and len(a.image_archive) != len(a.reports):
+        print('BLOCK --image-archive must be given once per report'); return 1
+    archives = a.image_archive or [None] * len(a.reports)
     seen = {}
-    for path in a.reports:
+    for path, archive in zip(a.reports, archives):
         try:
             report = json.load(open(path))
         except (OSError, ValueError) as exc:
             errors.append(f'{path}: report unreadable ({exc})'); continue
         if not isinstance(report, dict) or report.get('SchemaVersion') is None:
             errors.append(f'{path}: not a Trivy report'); continue
-        problems = report_problems(report)
+        problems = report_problems(report, archive)
         if problems:
             errors += [f'{path}: invalid scan evidence: {p}' for p in problems]
             continue
