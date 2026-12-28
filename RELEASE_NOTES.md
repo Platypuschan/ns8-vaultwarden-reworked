@@ -1,3 +1,10 @@
+# 0.2.0-rc.4 – Scan-Gate, libargon2 aus Debian 13, Widerrufsstatus
+
+- Die gebündelte `libargon2.so.1` stammt jetzt aus Debian 13 (glibc ab 2.34) statt Debian 11 und liegt zusammen mit den Debian-Paketangaben im Image, damit der Scanner sie als Paket prüft.
+- Der Widerrufsstatus (`get-configuration` → `revocation`) zeigt `stale_after_seconds`, `seconds_since_last_success` und `enforcement_guaranteed`. Solange Widerrufsläufe scheitern, ist kein zeitlich begrenzter Gruppenwiderruf zugesichert (siehe `docs/INSTALL-IDP.md`).
+- Unter SSO_ONLY wird die Standard-Seite `/recover-2fa` abgewiesen; der unterstützte Weg ist die Operator-Aktion `manage-user` mit `remove-2fa`.
+- Veröffentlichung nur noch nach Trivy-Richtlinie (behebbare HIGH/CRITICAL sperren); vorhandene Versions-Tags werden nicht überschrieben. Herkunft von Server-Quellstand, Basisimage, Web-Vault und Runtime-Cache wird geprüft.
+
 # 0.2.0-rc.3 – Alpine-Runtime, UI-Abhängigkeiten
 
 - Der Vaultwarden-Server läuft auf dem Alpine-Image (musl-Build der unveränderten Patches) statt auf Debian, plus aktuelle Alpine-Sicherheitsupdates. Die Datenbank (SQLite) und alle Einstellungen bleiben unverändert.
