@@ -13,6 +13,7 @@ containers it recorded, the image's own ancestors that nobody else uses) - never
 before/after difference, so resources of concurrent jobs survive.
 """
 import copy
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -63,13 +64,19 @@ def ancestors(image):
     return chain
 
 
-def tamper(archive, out, extra=None, fix_identity=False):
+def tamper(archive, out, extra=None, fix_identity=False, every_layer=False):
     """Copy of a docker-archive whose first layer additionally holds `extra` ({name: bytes}).
     fix_identity=False leaves the configuration's DiffID alone (the layer no longer hashes to it)."""
     with tarfile.open(archive) as src:
         members = {m.name: src.extractfile(m).read() for m in src.getmembers() if m.isfile()}
     manifest = json.loads(members['manifest.json'])
-    layer_name = manifest[0]['Layers'][0]
+    index = 0
+    if every_layer:      # the layer that really holds the replaced file
+        for i, name in enumerate(manifest[0]['Layers']):
+            with tarfile.open(fileobj=io.BytesIO(members[name])) as t:
+                if any(n in t.getnames() for n in extra or {}):
+                    index = i
+    layer_name = manifest[0]['Layers'][index]
     layer = io.BytesIO(members[layer_name])
     with tarfile.open(fileobj=layer, mode='a') as t:
         for name, data in (extra or {}).items():
@@ -77,7 +84,7 @@ def tamper(archive, out, extra=None, fix_identity=False):
     members[layer_name] = layer.getvalue()
     if fix_identity:
         config = json.loads(members[manifest[0]['Config']])
-        config['rootfs']['diff_ids'][0] = 'sha256:' + hashlib.sha256(members[layer_name]).hexdigest()
+        config['rootfs']['diff_ids'][index] = 'sha256:' + hashlib.sha256(members[layer_name]).hexdigest()
         members[manifest[0]['Config']] = json.dumps(config).encode()
     with tarfile.open(out, 'w') as t:
         for name, data in members.items():
@@ -154,11 +161,67 @@ class ModuleScan(unittest.TestCase):
         return run(*args, *extra, str(path))
 
     # ---- the real scratch module ---------------------------------------------------------------
-    def test_the_real_scratch_module_has_no_results_and_is_a_real_trivy_0_77_0_scan(self):
+    def payload(self):
+        """{path: bytes} of the built module archive."""
+        _, layers = scan_policy.archive_layers(self.archive)
+        files = {}
+        for _, blob in layers:
+            raw = gzip.decompress(blob) if blob[:2] == b'\x1f\x8b' else blob
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                files.update({m.name.lstrip('./'): tar.extractfile(m).read() for m in tar.getmembers() if m.isreg()})
+        return files
+
+    def test_the_real_module_scan_names_the_bundled_library_as_a_supported_debian_package(self):
         self.assertEqual(self.data['Trivy']['Version'], '0.77.0')
-        self.assertFalse(self.data.get('Results'), 'a scratch payload has nothing Trivy can match')
         self.assertEqual(self.data['ArtifactType'], 'container_image')
-        self.assertTrue(self.data['Metadata']['DiffIDs'])
+        self.assertEqual(self.data['Metadata']['OS']['Family'], 'debian')
+        self.assertFalse(self.data['Metadata']['OS'].get('EOSL'), 'an unsupported release gets no security updates: no coverage')
+        files = self.payload()
+        provenance = json.loads(files['imageroot/lib/libargon2.provenance.json'])
+        self.assertEqual(provenance['file']['sha256'], hashlib.sha256(files['imageroot/lib/libargon2.so.1']).hexdigest())
+        self.assertIn('deb.debian.org', provenance['origin'])
+        packages = [p for r in self.data['Results'] if r['Class'] == 'os-pkgs' for p in r.get('Packages') or []]
+        self.assertEqual([p['Name'] for p in packages], ['libargon2-1'])
+        found = packages[0]
+        self.assertEqual(found['SrcName'], 'argon2')
+        self.assertEqual(found['Version'] + '-' + found['Release'], provenance['version'])
+        self.assertEqual(found['SrcVersion'] + '-' + found['SrcRelease'], provenance['source_version'])
+
+    def test_a_wrong_library_or_inventory_in_the_real_module_blocks(self):
+        files = self.payload()
+        status = files['var/lib/dpkg/status.d/libargon2-1']
+        cases = {
+            'library bytes changed': {'imageroot/lib/libargon2.so.1': files['imageroot/lib/libargon2.so.1'] + b'x'},
+            'inventory version changed': {'var/lib/dpkg/status.d/libargon2-1': status.replace(b'Version: ', b'Version: 9')},
+            'inventory architecture changed': {'var/lib/dpkg/status.d/libargon2-1': status.replace(b'amd64', b'arm64')},
+        }
+        for label, extra in cases.items():
+            with self.subTest(label):
+                # the appended layer entry supersedes the file; evidence, identity and report binding are all made honest
+                archive = tamper(self.archive, self.tmp / 'component.tar', extra, fix_identity=True, every_layer=True)
+                evidence = json.loads(self.evidence_path.read_text()); evidence['archive_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
+                (self.tmp / 'component-evidence.json').write_text(json.dumps(evidence))
+                image_id, diff_ids = scan_policy.archive_identity(archive)
+                report = copy.deepcopy(self.data)
+                report['Metadata'].update(ImageID=image_id, DiffIDs=diff_ids, Layers=[{'DiffID': d} for d in diff_ids],
+                                          ImageConfig={**report['Metadata']['ImageConfig'], 'rootfs': {'type': 'layers', 'diff_ids': diff_ids}})
+                r = self.policy(report, archive=archive, evidence=self.tmp / 'component-evidence.json')
+                self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('libargon2', r.stdout)
+
+    def test_an_injected_high_for_the_scanned_library_blocks_the_real_module(self):
+        report = copy.deepcopy(self.data)
+        result = next(r for r in report['Results'] if r['Class'] == 'os-pkgs')
+        result.setdefault('Vulnerabilities', []).append({'VulnerabilityID': 'CVE-2099-INJECTED', 'Severity': 'HIGH',
+                                                         'PkgName': 'libargon2-1', 'InstalledVersion': 'x', 'FixedVersion': 'y'})
+        r = self.policy(report)
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('CVE-2099-INJECTED', r.stdout)
+
+    def test_an_sbom_like_report_without_the_real_inventory_blocks(self):
+        report = copy.deepcopy(self.data)
+        for result in report['Results']:
+            result.pop('Packages', None)
+        r = self.policy(report)
+        self.assertEqual(r.returncode, 1, r.stdout); self.assertIn('libargon2', r.stdout)
 
     def test_scan_image_wrote_the_evidence_of_the_scan_that_really_ran(self):
         evidence = json.loads(self.evidence_path.read_text())
@@ -254,7 +317,7 @@ class ModuleScan(unittest.TestCase):
 
     def test_a_report_with_a_blocking_finding_for_the_real_image_still_blocks(self):
         d = copy.deepcopy(self.data)
-        d['Results'] = [{'Target': 'module (fixture)', 'Class': 'os-pkgs', 'Type': 'alpine', 'Vulnerabilities': [
+        d['Results'] += [{'Target': 'module (fixture)', 'Class': 'os-pkgs', 'Type': 'alpine', 'Vulnerabilities': [
             {'VulnerabilityID': 'CVE-2099-1', 'Severity': 'CRITICAL', 'PkgName': 'x', 'InstalledVersion': '1', 'FixedVersion': '2'}]}]
         r = self.policy(d)
         self.assertEqual(r.returncode, 1); self.assertIn('CVE-2099-1', r.stdout)

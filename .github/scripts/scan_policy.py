@@ -20,6 +20,12 @@ findings removed does not pair with it), the report's Trivy version and a databa
 The report's Metadata must also name THIS archive (ImageID, DiffIDs, layers), with or without results. This
 binds a report to the run that made it; it does not protect against a job that may write all of its inputs.
 
+A library copied out of a distribution package into the scratch NS8 module (policy: ``bundled_components``) is not
+excused: every archive with an ``imageroot/`` tree must carry it together with the Debian package records of the
+build stage (``var/lib/dpkg/status.d``, md5sums, OS release) and a provenance record; the file bytes, those records,
+the image architecture and the package that THIS report names (os-pkgs, supported release, same source and versions)
+must agree. The rest of such a module still has to pass the package-free payload proof below, results or not.
+
 A payload image without any detectable package (the scratch NS8 module: only files) legitimately yields
 a Trivy report WITHOUT results. That is accepted only when the archive itself proves the payload is
 package-free: the layer bytes hash to the DiffIDs, every file lies below ``imageroot/`` or ``ui/``, and there is no
@@ -59,19 +65,15 @@ def load_policy(path, today):
             errors.append(f"policy: the exception for {entry['id']} expired on {expires}")
         else:
             exceptions[(entry['id'], entry.get('package'))] = entry
-    policy['_payload_exceptions'] = {}
-    for entry in policy.get('payload_exceptions', []):
-        try:
-            if not entry['path'].strip() or entry['path'].startswith('/') or not entry['reason'].strip():
-                raise KeyError('path/reason empty or absolute')
-            expires = datetime.date.fromisoformat(entry['expires'])
-        except (KeyError, ValueError, AttributeError, TypeError) as exc:
-            errors.append(f'policy: invalid payload exception {entry!r}: {exc}')
-            continue
-        if expires < today:
-            errors.append(f"policy: the payload exception for {entry['path']} expired on {expires}")
+    if 'payload_exceptions' in policy:
+        errors.append('policy: payload_exceptions are not supported; a bundled binary needs a bundled_components package inventory')
+    policy['_components'] = []
+    for entry in policy.get('bundled_components', []):
+        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k].startswith('imageroot/') for k in ('path', 'provenance')) \
+                or not all(isinstance(entry.get(k), str) and re.fullmatch(r'[a-z0-9][a-z0-9+.-]+', entry[k]) for k in ('package', 'source')):
+            errors.append(f'policy: invalid bundled component {entry!r}')
         else:
-            policy['_payload_exceptions'][entry['path']] = entry
+            policy['_components'].append(entry)
     return policy, exceptions, errors
 
 
@@ -124,8 +126,110 @@ def archive_layers(path):
     return config, layers
 
 
-def payload_problems(archive, allowed_binaries=()):
-    """The archive's bytes prove a package-free NS8 payload: layer hashes, file inventory, no packages/binaries."""
+def archive_files(archive):
+    """({path: [bytes of every layer that writes it]}, image configuration) of the regular files of a docker-archive."""
+    config, layers = archive_layers(archive)
+    files = {}
+    for _, blob in layers:
+        raw = gzip.decompress(blob) if blob[:2] == b'\x1f\x8b' else blob
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            for m in tar.getmembers():
+                path = m.name.lstrip('./').rstrip('/')
+                if not path.startswith(('imageroot/', 'etc/', 'var/lib/dpkg/')):
+                    continue    # only the module's files and package records; a runtime's content is not kept
+                if m.isreg():
+                    files.setdefault(path, []).append(tar.extractfile(m).read())
+                elif not m.isdir():
+                    files.setdefault(path, []).append(None)    # link or special file: never a component file
+    return files, json.loads(config)
+
+
+def component_problems(report, component, files, config):
+    """One bundled library: bytes, Debian package records, provenance and the scanner's package must agree."""
+    path, name, package = component['path'], component['source'], component['package']
+    status_path = f'var/lib/dpkg/status.d/{package}'
+    needed = (path, component['provenance'], status_path, status_path + '.md5sums', 'etc/os-release')
+    missing = [p for p in needed if len(files.get(p, [])) != 1 or files[p][0] is None]
+    if missing:
+        return [f'{package}: the module must hold each of these exactly once as a regular file: {", ".join(missing)}']
+    data, provenance_bytes, status_bytes, md5sums, os_release = (files[p][0] for p in needed)
+    try:
+        provenance = json.loads(provenance_bytes)
+        status = dict(line.split(': ', 1) for line in status_bytes.decode().splitlines() if ': ' in line and not line.startswith(' '))
+        release = dict(line.split('=', 1) for line in os_release.decode().splitlines() if '=' in line)
+        release = {k: v.strip('"') for k, v in release.items()}
+        # "Source: name (version)"; the version is only written when it differs from the binary version
+        source = re.fullmatch(r'(\S+)(?: \((\S+)\))?', status['Source'])
+        recorded = {'package': status['Package'], 'version': status['Version'], 'source': source[1],
+                    'source_version': source[2] or status['Version'], 'architecture': status['Architecture']}
+        claimed = {k: provenance[k] for k in recorded}
+        distribution, sha256 = provenance['distribution'], provenance['file']['sha256']
+        listed = [digest for digest, _, installed in (line.partition('  ') for line in md5sums.decode().splitlines())
+                  if re.fullmatch(r'usr/lib/[^/]+/' + re.escape(os.path.basename(path)), installed)]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return [f'{package}: unreadable package records or provenance ({type(exc).__name__})']
+    problems = []
+    if recorded != claimed or recorded['package'] != package or recorded['source'] != name or status.get('Status') != 'install ok installed':
+        problems.append(f'{package}: the dpkg status record and the provenance do not describe the same installed package of source {name}')
+    if recorded['architecture'] != config.get('architecture'):
+        problems.append(f"{package}: package architecture {recorded['architecture']} is not the image architecture {config.get('architecture')}")
+    if release.get('ID') != 'debian' or not release.get('VERSION_ID') or not isinstance(distribution, dict) \
+            or (distribution.get('id'), distribution.get('version_id')) != ('debian', release.get('VERSION_ID')):
+        problems.append(f'{package}: OS release and provenance do not name the same Debian release')
+    if provenance['file'].get('path') != path or sha256 != hashlib.sha256(data).hexdigest():
+        problems.append(f'{package}: sha256 of {path} differs from the provenance record')
+    if listed != [hashlib.md5(data).hexdigest()]:
+        problems.append(f'{package}: {path} is not the file listed in the md5sums of the Debian package')
+
+    # the scanner itself must have recognized exactly this package in a release that still gets security updates
+    metadata = report.get('Metadata') if isinstance(report.get('Metadata'), dict) else {}
+    scanned_os = metadata.get('OS') if isinstance(metadata.get('OS'), dict) else {}
+    if scanned_os.get('EOSL'):
+        problems.append(f"{package}: Debian {scanned_os.get('Name')} is past its end of support; the scan cannot cover it")
+    if scanned_os.get('Family') != 'debian' or str(scanned_os.get('Name', '')).split('.')[0] != release.get('VERSION_ID'):
+        problems.append(f'{package}: the scanner did not detect the Debian release of the package records')
+
+    def version(entry, prefix):
+        value = str(entry.get(prefix + 'Version'))
+        if entry.get(prefix + 'Release'):
+            value += '-' + str(entry[prefix + 'Release'])
+        return f"{entry[prefix + 'Epoch']}:{value}" if entry.get(prefix + 'Epoch') else value
+
+    seen = [{'package': p.get('Name'), 'version': version(p, ''), 'source': p.get('SrcName'),
+             'source_version': version(p, 'Src'), 'architecture': p.get('Arch')}
+            for r in report.get('Results') or [] if isinstance(r, dict) and r.get('Class') == 'os-pkgs' and r.get('Type') == 'debian'
+            for p in r.get('Packages') or [] if isinstance(p, dict)]
+    if seen != [recorded]:
+        problems.append(f"{package}: the vulnerability scan does not list exactly {package} {recorded['version']} (source {name})")
+    return problems
+
+
+def module_content(archive):
+    """(files, configuration) of an archive with an imageroot/ tree (the NS8 module), else None; unreadable
+    archives are None too: identity_problems refuses them."""
+    try:
+        files, config = archive_files(archive)
+    except (ValueError, OSError, TypeError, tarfile.TarError):
+        return None
+    return (files, config) if any(p.startswith('imageroot/') for p in files) else None
+
+
+def module_problems(report, archive, content, components):
+    """The NS8 module: its bundled libraries are inventoried and scanned, everything else is package-free payload.
+    Other images (the runtime) are decided by their scan results alone."""
+    files, config = content
+    problems, allowed = [], {'etc/os-release', 'etc/debian_version'}
+    for component in components:
+        problems += component_problems(report, component, files, config)
+        status_path = f"var/lib/dpkg/status.d/{component['package']}"
+        allowed |= {component['path'], component['provenance'], status_path, status_path + '.md5sums'}
+    return problems + payload_problems(archive, allowed)
+
+
+def payload_problems(archive, allowed_files=()):
+    """The archive's bytes prove a package-free NS8 payload: layer hashes, file inventory, no packages/binaries.
+    ``allowed_files`` are the inventoried component files that module_problems verifies itself."""
+    allowed_dirs = {'/'.join(f.split('/')[:i]) for f in allowed_files for i in range(1, len(f.split('/')))}
     try:
         config, layers = archive_layers(archive)
         diff_ids = json.loads(config)['rootfs']['diff_ids']
@@ -152,6 +256,8 @@ def payload_problems(archive, allowed_binaries=()):
             lower = path.lower()
             if '..' in parts or m.name.startswith('/'):
                 problems.append(f'unsafe path {m.name!r}'); continue
+            if (m.isreg() and path in allowed_files) or (m.isdir() and path in allowed_dirs):
+                continue    # the component files and their parent directories, verified against each other
             if parts[0] not in PAYLOAD_ROOTS:
                 problems.append(f'{path} is outside the payload roots {PAYLOAD_ROOTS}: this is not a package-free payload image')
                 continue
@@ -163,8 +269,6 @@ def payload_problems(archive, allowed_binaries=()):
                 continue
             if not (m.isreg() or m.isdir()):
                 problems.append(f'{path} is a special file'); continue
-            if path in allowed_binaries:
-                continue    # a named, reasoned and expiring exception for one component Trivy cannot see (policy: payload_exceptions)
             if parts[-1].lower() in FORBIDDEN_NAMES or lower.endswith(FORBIDDEN_SUFFIXES) or any(f'/{d}/' in f'/{lower}/' for d in FORBIDDEN_DIRS):
                 problems.append(f'{path} is a package database, language manifest or code archive that Trivy would have to report on')
                 continue
@@ -218,7 +322,7 @@ def evidence_problems(path, report, report_bytes, archive, today):
     return problems
 
 
-def identity_problems(report, archive, allowed_binaries=(), payload=True):
+def identity_problems(report, archive, payload=True):
     """Evidence that Trivy really processed THIS archive's layers. Required for EVERY report, with or without
     results; the package-free payload proof is added only for a report without results (``payload``)."""
     if archive is None:
@@ -246,14 +350,17 @@ def identity_problems(report, archive, allowed_binaries=(), payload=True):
     if not isinstance((report.get('Trivy') or {}).get('Version'), str) or not report['Trivy']['Version']:
         problems.append('the report names no Trivy version')
     if payload:
-        problems += payload_problems(archive, allowed_binaries)
+        problems += payload_problems(archive)
     return problems
 
 
-def report_problems(report, archive=None, allowed_binaries=()):
+def report_problems(report, archive=None, components=()):
     """A report is evidence of a scan only if it names the scanned artifact and every result names the
     scanned target and its class. An empty entry, such as ``{"Results": [{}]}``, is not a scan."""
     problems = []
+    module = module_content(archive) if components and archive is not None else None
+    if module:
+        problems += module_problems(report, archive, module, components)
     if report.get('ArtifactType') != 'container_image':
         problems.append('ArtifactType is not container_image')
     if not isinstance(report.get('ArtifactName'), str) or not report['ArtifactName'].strip():
@@ -263,10 +370,10 @@ def report_problems(report, archive=None, allowed_binaries=()):
         problems.append('ArtifactID is missing or not a sha256 digest')
     results = report.get('Results')
     if results:    # results do not excuse the identity: a foreign report must not pass because it names some target
-        problems += [f'the report is not of the scanned archive: {p}' for p in identity_problems(report, archive, allowed_binaries, payload=False)]
+        problems += [f'the report is not of the scanned archive: {p}' for p in identity_problems(report, archive, payload=False)]
     if 'Results' not in report or results is None or results == []:
         # a payload without any detectable package: acceptable only with the proven archive identity
-        found = identity_problems(report, archive, allowed_binaries)
+        found = identity_problems(report, archive, payload=not module)    # a module's payload is checked above
         problems += [f'the report contains no scanned target: {p}' for p in found]
         return problems
     if not isinstance(results, list):
@@ -330,7 +437,7 @@ def main(argv=None):
             errors.append(f'{path}: report unreadable ({exc})'); continue
         if not isinstance(report, dict) or report.get('SchemaVersion') is None:
             errors.append(f'{path}: not a Trivy report'); continue
-        problems = report_problems(report, archive, policy['_payload_exceptions']) + evidence_problems(evidence, report, report_bytes, archive, today)
+        problems = report_problems(report, archive, policy['_components']) + evidence_problems(evidence, report, report_bytes, archive, today)
         if problems:
             errors += [f'{path}: invalid scan evidence: {p}' for p in problems]
             continue

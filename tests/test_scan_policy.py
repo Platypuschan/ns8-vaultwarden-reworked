@@ -30,7 +30,7 @@ def report(*vulns, artifact=None):
             'Results': [{'Target': 'fixture (alpine 3.99)', 'Class': 'os-pkgs', 'Type': 'alpine', 'Vulnerabilities': list(vulns)}]}
 
 
-def make_archive(path, files=None):
+def make_archive(path, files=None, architecture='amd64'):
     """A minimal docker-archive with one layer holding `files` ({name: bytes}); returns the archive path."""
     files = files if files is not None else {'imageroot/actions/x/10run': b'#!/bin/sh\n'}
     layer = io.BytesIO()
@@ -38,7 +38,7 @@ def make_archive(path, files=None):
         for name, data in files.items():
             info = tarfile.TarInfo(name); info.size = len(data); info.mode = 0o644; t.addfile(info, io.BytesIO(data))
     layer_bytes = layer.getvalue()
-    config = json.dumps({'architecture': 'amd64', 'os': 'linux', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + hashlib.sha256(layer_bytes).hexdigest()]}}).encode()
+    config = json.dumps({'architecture': architecture, 'os': 'linux', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + hashlib.sha256(layer_bytes).hexdigest()]}}).encode()
     with tarfile.open(path, 'w') as t:
         for name, data in (('config.json', config), ('layer.tar', layer_bytes),
                            ('manifest.json', json.dumps([{'Config': 'config.json', 'Layers': ['layer.tar'], 'RepoTags': ['scan:latest']}]).encode())):
@@ -60,6 +60,132 @@ def make_evidence(path, archive, version='0.77.0', report_file=None, **override)
     return path
 
 
+LIB = 'imageroot/lib/libargon2.so.1'
+PROVENANCE = 'imageroot/lib/libargon2.provenance.json'
+STATUS = 'var/lib/dpkg/status.d/libargon2-1'
+MD5SUMS = STATUS + '.md5sums'
+VERSION = '0~20190702+dfsg-4+b2'
+SOURCE_VERSION = '0~20190702+dfsg-4'
+SO = b'\x7fELF\x02\x01\x01\x00 synthetic library bytes'
+
+
+def provenance(so=SO, **override):
+    return {'package': 'libargon2-1', 'version': VERSION, 'source': 'argon2', 'source_version': SOURCE_VERSION, 'architecture': 'amd64',
+            'distribution': {'id': 'debian', 'version_id': '13', 'codename': 'trixie'}, 'origin': 'http://deb.debian.org/debian trixie/main',
+            'file': {'path': LIB, 'sha256': hashlib.sha256(so).hexdigest()}, **override}
+
+
+def status(version=VERSION, arch='amd64', source=f'argon2 ({SOURCE_VERSION})', state='install ok installed'):
+    return f'Package: libargon2-1\nStatus: {state}\nArchitecture: {arch}\nSource: {source}\nVersion: {version}\n'.encode()
+
+
+def component_files(so=SO, **replace):
+    """The module payload with its bundled Debian library and the package inventory of the build stage."""
+    files = {'imageroot/actions/x/10run': b'#!/bin/sh\n', LIB: so, PROVENANCE: json.dumps(provenance(so)).encode(),
+             'etc/os-release': b'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', 'etc/debian_version': b'13.8\n', STATUS: status(),
+             MD5SUMS: f'{hashlib.md5(so).hexdigest()}  usr/lib/x86_64-linux-gnu/libargon2.so.1\n'.encode()}
+    for key, value in replace.items():
+        name = {'library': LIB, 'provenance': PROVENANCE, 'status': STATUS, 'md5sums': MD5SUMS, 'os_release': 'etc/os-release'}[key]
+        files.pop(name) if value is None else files.__setitem__(name, value)
+    return files
+
+
+def package(**override):
+    """The shape of a --list-all-pkgs entry of Trivy 0.77.0 for this package."""
+    return {'Name': 'libargon2-1', 'Version': '0~20190702+dfsg', 'Release': '4+b2', 'Arch': 'amd64', 'SrcName': 'argon2',
+            'SrcVersion': '0~20190702+dfsg', 'SrcRelease': '4', **override}
+
+
+class BundledComponent(unittest.TestCase):
+    """The committed policy: the library copied into the module must be a genuine, scanned Debian package."""
+
+    def check(self, files=None, packages=None, vulns=(), os_info=None, architecture='amd64', results=None, today='2026-12-27'):
+        files = component_files() if files is None else files
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = make_archive(Path(tmp) / 'module.tar', files, architecture)
+            r = report()
+            r['Metadata'] = {**identity_metadata(archive), 'OS': os_info or {'Family': 'debian', 'Name': '13.8'}}
+            r['Results'] = [{'Target': 'module (debian 13.8)', 'Class': 'os-pkgs', 'Type': 'debian',
+                             'Packages': [package()] if packages is None else packages, 'Vulnerabilities': list(vulns)}]
+            if results is not None:
+                r['Results'] = results
+                if not results:
+                    del r['Results']
+            path = Path(tmp) / 'r.json'; path.write_text(json.dumps(r))
+            evidence = make_evidence(Path(tmp) / 'e.json', archive, report_file=path)
+            import contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = scan_policy.main(['--policy', str(POLICY), '--today', today, '--image-archive', str(archive),
+                                         '--scan-evidence', str(evidence), str(path)])
+            return code, out.getvalue()
+
+    def blocked(self, needle, **kw):
+        code, out = self.check(**kw)
+        self.assertEqual(code, 1, out); self.assertNotIn('OK scan policy', out); self.assertIn(needle, out)
+
+    def test_the_committed_policy_has_no_payload_exception_and_requires_the_component(self):
+        policy = json.loads(POLICY.read_text())
+        self.assertNotIn('payload_exceptions', policy)
+        self.assertEqual(policy['bundled_components'], [{'path': LIB, 'package': 'libargon2-1', 'source': 'argon2', 'provenance': PROVENANCE}])
+
+    def test_the_inventoried_and_scanned_library_passes(self):
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+
+    def test_a_missing_part_of_the_inventory_blocks(self):
+        for key in ('library', 'provenance', 'status', 'md5sums', 'os_release'):
+            with self.subTest(key):
+                self.blocked('libargon2', files=component_files(**{key: None}))
+
+    def test_a_scan_that_did_not_recognize_exactly_this_package_blocks(self):
+        for label, kw in {'no results': dict(results=[]), 'no packages': dict(packages=[]),
+                          'another package': dict(packages=[package(Name='libfoo')]),
+                          'another version': dict(packages=[package(Release='4+b1')]),
+                          'another source': dict(packages=[package(SrcName='foo')]),
+                          'another source version': dict(packages=[package(SrcRelease='3')]),
+                          'another architecture': dict(packages=[package(Arch='arm64')]),
+                          'not an os package result': dict(results=[{'Target': 't', 'Class': 'lang-pkgs', 'Type': 'debian', 'Packages': [package()]}])}.items():
+            with self.subTest(label):
+                self.blocked('libargon2', **kw)
+
+    def test_a_distribution_without_security_coverage_blocks(self):
+        self.blocked('end of support', os_info={'Family': 'debian', 'Name': '13.8', 'EOSL': True})
+        self.blocked('libargon2', os_info={'Family': 'debian', 'Name': '11.11'})
+        self.blocked('libargon2', os_info={'Family': 'alpine', 'Name': '13.8'})
+
+    def test_bytes_that_are_not_the_recorded_package_file_block(self):
+        other = SO + b'!'
+        self.blocked('sha256', files=component_files(so=SO, provenance=json.dumps(provenance(other)).encode()))
+        self.blocked('md5sums', files=component_files(so=other, md5sums=component_files()[MD5SUMS]))
+
+    def test_version_architecture_and_source_must_agree(self):
+        for label, files, kw in (
+                ('status version', component_files(status=status(version='0~20190702+dfsg-4+b9')), {}),
+                ('status architecture', component_files(status=status(arch='arm64')), {}),
+                ('status source', component_files(status=status(source='foo')), {}),
+                ('not installed', component_files(status=status(state='deinstall ok config-files')), {}),
+                ('provenance version', component_files(provenance=json.dumps(provenance(version='1')).encode()), {}),
+                ('provenance source', component_files(provenance=json.dumps(provenance(source='foo')).encode()), {}),
+                ('provenance not json', component_files(provenance=b'x'), {}),
+                ('image architecture', component_files(), dict(architecture='arm64'))):
+            with self.subTest(label):
+                self.blocked('libargon2', files=files, **kw)
+
+    def test_results_do_not_excuse_other_content_in_the_module(self):
+        for label, extra in {'another binary': {'imageroot/bin/tool': b'\x7fELF\x02\x01\x01'},
+                             'another package record': {'var/lib/dpkg/status.d/other': b'Package: other\n'},
+                             'a file outside the payload': {'usr/lib/x86_64-linux-gnu/libfoo.so': b'x'},
+                             'a whiteout of the inventory': {'var/lib/dpkg/status.d/.wh.libargon2-1': b''}}.items():
+            with self.subTest(label):
+                code, out = self.check(files={**component_files(), **extra})
+                self.assertEqual(code, 1, out); self.assertNotIn('OK scan policy', out)
+
+    def test_a_fixable_high_in_the_library_blocks_and_names_it(self):
+        high = {'VulnerabilityID': 'CVE-2099-ARGON', 'Severity': 'HIGH', 'PkgName': 'libargon2-1', 'InstalledVersion': VERSION, 'FixedVersion': '9'}
+        self.blocked('CVE-2099-ARGON', vulns=[high])
+
+
 class ScanPolicy(unittest.TestCase):
     def run_policy(self, reports, policy=None, today='2026-12-27', evidence=None, archive_files=None, identity=True):
         """`evidence(i, archive_path) -> path` overrides the default honest evidence of report i. An honest
@@ -74,7 +200,10 @@ class ScanPolicy(unittest.TestCase):
                 version = r.get('Trivy', {}).get('Version', '0.77.0') if isinstance(r, dict) else '0.77.0'
                 ev = evidence(i, archive) if evidence else make_evidence(Path(tmp) / f'e{i}.json', archive, version, report_file=p)
                 extra += ['--image-archive', str(archive), '--scan-evidence', str(ev)]
-            policy_path = Path(tmp) / 'policy.json'; policy_path.write_text(json.dumps(policy)) if policy else policy_path.write_text(POLICY.read_text())
+            # without an explicit policy: the committed one minus the module's component requirement (these fixtures
+            # test the generic mechanics with synthetic payloads; BundledComponent tests the committed requirement)
+            generic = {k: v for k, v in json.loads(POLICY.read_text()).items() if k != 'bundled_components'}
+            policy_path = Path(tmp) / 'policy.json'; policy_path.write_text(json.dumps(policy or generic))
             import io as _io, contextlib
             out = _io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -152,26 +281,6 @@ class ScanPolicy(unittest.TestCase):
                     return make_evidence(d / 'ev.json', archive, report_file=d / f'r{i}.json')   # evidence honestly bound to this very report
                 code, out = self.run_policy([honest], evidence=ev, identity=False if label == 'no metadata' else True)
                 self.assertEqual(code, 1, out); self.assertIn('not of the scanned archive', out)
-
-    def test_a_bundled_component_trivy_cannot_see_passes_only_as_a_named_expiring_exception(self):
-        files = {'imageroot/a': b'x', 'imageroot/lib/libfoo.so.1': b'\x7fELF\x02\x01\x01\x00'}
-        with tempfile.TemporaryDirectory() as tmp:
-            image_id, diff_ids = scan_policy.archive_identity(make_archive(Path(tmp) / 'a.tar', files))
-        def payload_report():
-            r = report(); del r['Results']
-            r['Metadata'] = {'ImageID': image_id, 'DiffIDs': diff_ids, 'Size': 10, 'Layers': [{'DiffID': d} for d in diff_ids], 'ImageConfig': {'rootfs': {'diff_ids': diff_ids}}}
-            return r
-        entry = {'path': 'imageroot/lib/libfoo.so.1', 'reason': 'Debian library copied out of its package at build time', 'expires': '2027-03-31'}
-        base = {'fail_severities': ['CRITICAL', 'HIGH'], 'ignore_unfixed': True, 'exceptions': []}
-        self.assertEqual(self.run_policy([payload_report()], {**base}, archive_files=files)[0], 1)          # not named: blocked
-        self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [entry]}, archive_files=files)[0], 0)
-        code, out = self.run_policy([payload_report()], {**base, 'payload_exceptions': [entry]}, archive_files=files, today='2027-04-01')
-        self.assertEqual(code, 1); self.assertIn('expired', out)
-        for bad in ({**entry, 'reason': ''}, {**entry, 'expires': 'soon'}, {**entry, 'path': '/imageroot/lib/libfoo.so.1'}, {'reason': 'r', 'expires': '2027-03-31'}):
-            with self.subTest(bad=bad):
-                self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [bad]}, archive_files=files)[0], 1)
-        other = {**entry, 'path': 'imageroot/lib/other.so'}                                             # another path does not cover it
-        self.assertEqual(self.run_policy([payload_report()], {**base, 'payload_exceptions': [other]}, archive_files=files)[0], 1)
 
     def test_evidence_and_archive_are_mandatory(self):
         with tempfile.TemporaryDirectory() as tmp:
