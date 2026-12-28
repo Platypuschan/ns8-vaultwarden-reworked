@@ -311,18 +311,48 @@ class ScanPolicy(unittest.TestCase):
         self.assertTrue(policy['ignore_unfixed'])
         self.assertEqual(policy['exceptions'], [])
 
-    @unittest.skipUnless(os.environ.get('SCAN_REPORT'), 'set SCAN_REPORT to a real Trivy JSON report')
+    @unittest.skipUnless(os.environ.get('SCAN_REPORT') and os.environ.get('SCAN_ARCHIVE') and os.environ.get('SCAN_EVIDENCE'),
+                         'set SCAN_REPORT, SCAN_ARCHIVE and SCAN_EVIDENCE to one unchanged real producer triple (report, scanned archive, evidence)')
     def test_a_real_full_trivy_report_is_accepted_and_the_same_report_with_an_injected_critical_blocks(self):
-        real = json.loads(Path(os.environ['SCAN_REPORT']).read_text())
-        # a real report decides by its content: this policy only blocks fixable CRITICAL findings
+        """The real triple stays byte-identical (real Metadata, real archive, real evidence): the production identity
+        and report-binding checks are NOT bypassed. Only the injected variant is a reconstructed fixture: its report
+        bytes differ by one finding, so its evidence is re-bound to those bytes (everything else stays real)."""
+        import contextlib
+        report_path, archive, evidence_path = (Path(os.environ[k]) for k in ('SCAN_REPORT', 'SCAN_ARCHIVE', 'SCAN_EVIDENCE'))
+        real = json.loads(report_path.read_text())
         policy = {'fail_severities': ['CRITICAL'], 'ignore_unfixed': True, 'exceptions': []}
+        self.assertTrue(real.get('Metadata', {}).get('ImageID'), 'a real producer report carries its image identity')
+
+        def run(report_file, archive_file, evidence_file):
+            with tempfile.TemporaryDirectory() as tmp:
+                pol = Path(tmp) / 'policy.json'; pol.write_text(json.dumps(policy))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = scan_policy.main(['--policy', str(pol), '--today', '2026-12-27', '--image-archive', str(archive_file),
+                                             '--scan-evidence', str(evidence_file), str(report_file)])
+                return code, out.getvalue()
+
         has_critical = any(v.get('Severity') == 'CRITICAL' and v.get('FixedVersion')
                            for r in real['Results'] for v in r.get('Vulnerabilities') or [])
-        self.assertEqual(self.run_policy([real], policy=policy)[0], 1 if has_critical else 0)
-        injected = copy.deepcopy(real)
-        injected['Results'][0].setdefault('Vulnerabilities', []).append(vuln(id='CVE-2099-INJECTED', severity='CRITICAL'))
-        code, out = self.run_policy([injected], policy=policy)
-        self.assertEqual(code, 1); self.assertIn('CVE-2099-INJECTED', out)
+        code, out = run(report_path, archive, evidence_path)
+        self.assertEqual(code, 1 if has_critical else 0, out)
+        with tempfile.TemporaryDirectory() as tmp:
+            injected = copy.deepcopy(real)
+            injected['Results'][0].setdefault('Vulnerabilities', []).append(vuln(id='CVE-2099-INJECTED', severity='CRITICAL'))
+            inj = Path(tmp) / 'injected.json'; inj.write_text(json.dumps(injected))
+            ev = json.loads(evidence_path.read_text()); ev['report_sha256'] = hashlib.sha256(inj.read_bytes()).hexdigest()
+            inj_ev = Path(tmp) / 'injected-evidence.json'; inj_ev.write_text(json.dumps(ev))
+            code, out = run(inj, archive, inj_ev)
+            self.assertEqual(code, 1); self.assertIn('CVE-2099-INJECTED', out)
+            # the same injected bytes against the ORIGINAL evidence stay denied: the report binding is not bypassed
+            code, out = run(inj, archive, evidence_path)
+            self.assertEqual(code, 1); self.assertNotIn('OK scan policy', out)
+            # the real report against a foreign archive stays denied: the identity check is not bypassed
+            foreign = make_archive(Path(tmp) / 'foreign.tar')
+            ev2 = json.loads(evidence_path.read_text()); ev2['archive_sha256'] = hashlib.sha256(foreign.read_bytes()).hexdigest()
+            fe = Path(tmp) / 'foreign-evidence.json'; fe.write_text(json.dumps(ev2))
+            code, out = run(report_path, foreign, fe)
+            self.assertEqual(code, 1); self.assertNotIn('OK scan policy', out)
 
 
 if __name__ == '__main__':
