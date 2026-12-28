@@ -22,7 +22,10 @@ cache="$(mktemp -d)"; chmod 777 "$cache"
 trap 'rm -rf "$cache"' EXIT
 SCANNERS=vuln
 name=(); [[ -z "${SCAN_CONTAINER_NAME:-}" ]] || name=(--name "$SCAN_CONTAINER_NAME")
-"$engine" run --rm "${name[@]}" -v "$work:/work" -v "$cache:/cache" -e TRIVY_CACHE_DIR=/cache "$TRIVY_IMAGE" \
+# Docker runs the scanner as root by default: the database it downloads could then not be removed by the
+# calling user and the cleanup trap would fail the gate. Rootless Podman already maps root to the caller.
+user=(); [[ "$(basename "$engine")" != docker ]] || user=(--user "$(id -u):$(id -g)")
+"$engine" run --rm "${name[@]}" "${user[@]}" -v "$work:/work" -v "$cache:/cache" -e TRIVY_CACHE_DIR=/cache "$TRIVY_IMAGE" \
     image --input "/work/image-$n.tar" --format json --output "/work/report-$n.json" --scanners "$SCANNERS" --list-all-pkgs --quiet
 [[ -s "$work/report-$n.json" ]] || { echo "scan-image: Trivy wrote no report" >&2; exit 1; }
 [[ -s "$cache/db/metadata.json" ]] || { echo "scan-image: no vulnerability database metadata after the scan" >&2; exit 1; }
