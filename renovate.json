@@ -178,6 +178,19 @@
       ],
       "overrideDatasource": "git-refs",
       "overridePackageName": "https://github.com/NethServer/ns8-github-actions"
+    },
+    {
+      "description": "The server of the base image and the compiled source commit are one version: a base image update alone is never a server upgrade. CI (verify_runtime_coherence.py) fails with the two disagreeing versions until prototype/vaultwarden/Containerfile (commit, VW_VERSION, labels), the patch and the web vault are updated together by hand.",
+      "matchPackageNames": [
+        "docker.io/vaultwarden/server"
+      ],
+      "automerge": false,
+      "addLabels": [
+        "vaultwarden-server-coordinated-update"
+      ],
+      "prBodyNotes": [
+        "Do not merge this alone: the patched server is compiled from a pinned upstream commit. Update the commit, VW_VERSION, labels and the patch together; `.github/scripts/verify_runtime_coherence.py` must pass."
+      ]
     }
   ]
 }

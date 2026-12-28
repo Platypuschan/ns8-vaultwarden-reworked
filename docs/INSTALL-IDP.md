@@ -310,6 +310,17 @@ Minuten die Vaultwarden-Konten mit der AD-Gruppe ab:
   Gerätesitzungen erhalten; dann ist kein zeitlich begrenzter Gruppenwiderruf
   zugesichert. Den Widerrufsstatus deshalb überwachen.
 
+**Ausfallgrenze.** Nach einem erfolgreichen Lauf wird ein ausgeschiedener Benutzer
+innerhalb einer Timerperiode (2 Minuten) abgemeldet. Solange Läufe scheitern (IdP, LDAP
+oder Vaultwarden nicht erreichbar), besteht diese Grenze **nicht**: bestehende
+Gerätesitzungen bleiben bewusst erhalten (kein globales Abmelden bei einem Ausfall, das
+wäre ein Verfügbarkeitsentscheid des Owners). `get-configuration` → `revocation` zeigt
+`stale_after_seconds` (360), `seconds_since_last_success` und `enforcement_guaranteed`;
+`state: warning` beginnt nach 360 s ohne Erfolg oder nach drei Fehlern in Folge. Wie lang
+ein Ausfall hingenommen wird, muss der Betreiber festlegen und per Alarm auf `warning`
+bzw. `enforcement_guaranteed=false` durchsetzen (z. B. Abfrage der Aktion alle 5 Minuten);
+das Modul sendet selbst keine Benachrichtigung.
+
 Der interne `ADMIN_TOKEN` bleibt ausschließlich im Modul. Der Browser meldet
 sich über seine NS8-Sitzung an; jede geschützte Anfrage prüft aktuelle
 Cluster-Adminrechte. Der Widerrufsstatus steht in `get-configuration` unter

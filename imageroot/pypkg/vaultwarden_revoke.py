@@ -287,6 +287,8 @@ def read_admin_token(token_path='admin-worker.token', env_path='vaultwarden.env'
 
 
 STATUS_FILE = 'revocation-status.json'
+# Timer period is 120 s; three missed runs plus slack. After this the status is a warning.
+STALE_AFTER_SECONDS = 360
 
 def initialize_status(state_dir='.'):
     from datetime import datetime, timezone
@@ -336,9 +338,16 @@ def status(state_dir='.'):
         return {'state': 'warning', 'last_success': None, 'consecutive_errors': 0}
     success = result.get('last_success')
     baseline = success or result.get('monitor_started')
+    age = None
     try:
-        stale = not baseline or (datetime.now(timezone.utc) - datetime.fromisoformat(baseline)).total_seconds() > 360
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(baseline)).total_seconds()
+        stale = age > STALE_AFTER_SECONDS
     except (ValueError, TypeError):
         stale = True
     result['state'] = 'warning' if stale or result.get('consecutive_errors', 0) >= 3 else ('ok' if success else 'pending')
+    # Visible bound: a revoked user is cut off within one timer period of a successful run.
+    # While runs fail (IdP, LDAP or Vaultwarden down) there is NO bound; this is how long that has lasted.
+    result['stale_after_seconds'] = STALE_AFTER_SECONDS
+    result['seconds_since_last_success'] = None if age is None else max(0, int(age))
+    result['enforcement_guaranteed'] = result['state'] in ('ok', 'pending') and not stale
     return result

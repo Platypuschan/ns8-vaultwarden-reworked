@@ -1,0 +1,33 @@
+{
+ "SchemaVersion": 2,
+ "Trivy": {
+  "Version": "0.77.0"
+ },
+ "ReportID": "01a2b8ad-0507-7686-9db1-36c32913c8aa",
+ "CreatedAt": "2026-12-27T18:04:36.487429476Z",
+ "ArtifactID": "sha256:72a5f812c719ad5a129427376b0113721fccb3ba114bc7ed64b724108b88bb56",
+ "ArtifactName": "trimmed-from-real-report",
+ "ArtifactType": "container_image",
+ "Results": [
+  {
+   "Target": "/work/img.tar (alpine 3.25.1)",
+   "Class": "os-pkgs",
+   "Type": "alpine",
+   "Vulnerabilities": [
+    {
+     "VulnerabilityID": "CVE-2026-124747",
+     "PkgName": "busybox",
+     "InstalledVersion": "1.38.0-r9",
+     "FixedVersion": "1.38.0-r12",
+     "Status": "fixed",
+     "Severity": "HIGH"
+    }
+   ]
+  },
+  {
+   "Target": "usr/local/bin/traefik",
+   "Class": "lang-pkgs",
+   "Type": "gobinary"
+  }
+ ]
+}

@@ -1,0 +1,17 @@
+{
+  "description": "Binding promotion policy. A fixable CRITICAL or HIGH finding in the module or runtime image blocks the promotion. Unfixed findings are reported by the SARIF scan but do not block. Exceptions need id, reason and an expiry date.",
+  "fail_severities": [
+    "CRITICAL",
+    "HIGH"
+  ],
+  "ignore_unfixed": true,
+  "exceptions": [],
+  "bundled_components": [
+    {
+      "path": "imageroot/lib/libargon2.so.1",
+      "package": "libargon2-1",
+      "source": "argon2",
+      "provenance": "imageroot/lib/libargon2.provenance.json"
+    }
+  ]
+}

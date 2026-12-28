@@ -21,9 +21,15 @@ interrupted between these operations, startup refuses an incoherent pair; the
 next locked ensure replays the projection without generating another token.
 Other environment lines (including OIDC/SMTP configuration) are retained.
 
-The module bundles Debian Bullseye's `libargon2.so.1` from a digest-pinned build
+The module bundles Debian 13's `libargon2.so.1` from a digest-pinned build
 stage (including its license). Its stable C ABI avoids dependencies on a host
-Python wheel/version or the presence of a host Argon2 package. Tests outside a
+Python wheel/version or the presence of a host Argon2 package; it needs glibc
+2.34 or newer. Next to it the image carries Debian's own package records
+(`/var/lib/dpkg/status.d`, OS release) and `imageroot/lib/libargon2.provenance.json`
+(package, versions, architecture, origin, sha256), so Trivy scans it as the
+Debian package it is. The promotion policy (`bundled_components` in
+`.github/trivy-policy.json`) blocks when bytes, records, architecture and scanned
+package disagree or the Debian release is past its end of support. Tests outside a
 built module use the host's `libargon2-1`. Verification is local in-process;
 neither token nor PHC is passed through argv or environment. Generation still
 uses the existing isolated `vaultwarden hash` PTY, with the token sent through

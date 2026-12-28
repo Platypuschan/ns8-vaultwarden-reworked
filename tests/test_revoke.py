@@ -130,6 +130,22 @@ class RevokeTests(unittest.TestCase):
         revoke.write_status(state_dir=self.dir.name)
         self.assertNotIn('reason', revoke.status(self.dir.name))
 
+    def test_status_shows_the_enforcement_bound_and_the_length_of_an_outage(self):
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+        revoke.write_status(state_dir=self.dir.name)
+        fresh = revoke.status(self.dir.name)
+        self.assertEqual((fresh['state'], fresh['stale_after_seconds'], fresh['enforcement_guaranteed']), ('ok', 360, True))
+        self.assertLess(fresh['seconds_since_last_success'], 5)
+        path = Path(self.dir.name) / revoke.STATUS_FILE
+        data = _json.loads(path.read_text())
+        data['last_success'] = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+        data['last_error'] = 'LDAP unavailable'; data['consecutive_errors'] = 7
+        path.write_text(_json.dumps(data))
+        outage = revoke.status(self.dir.name)
+        self.assertEqual((outage['state'], outage['enforcement_guaranteed']), ('warning', False))
+        self.assertGreaterEqual(outage['seconds_since_last_success'], 1790)
+
     def test_status_preserves_last_success_and_warns_after_repeated_errors(self):
         success = revoke.write_status(report={'legacy_disabled': 2}, state_dir=self.dir.name)
         self.assertEqual(revoke.status(self.dir.name)['state'], 'ok')
