@@ -15,7 +15,7 @@ Die Runtime sperrt zusätzlich persönliche API-Key-Gerätelogins im SSO-only-Mo
 - [Historische Prototyp-Prüfnachweise](docs/TESTING.md)
 - Entscheidungen: [ADR 0003 Widerruf-Timer](docs/decisions/0003-revocation-timer.md)
 
-Eigenständige Paketnamen: `ghcr.io/platypuschan/vaultwarden-reworked` und `ghcr.io/platypuschan/vaultwarden-reworked-server`. Benötigt `ghcr.io/platypuschan/idp-reworked:0.1.0-rc.4` oder neuer; den IdP zuerst aktualisieren. Keine Stable-/Katalogfreigabe, keine automatische Migration bestehender Module. Die Pakete sind öffentlich abrufbar; die gemeinsame NS8-Installation ist auf Debian 13 und Rocky 9 geprüft.
+Eigenständige Paketnamen: `ghcr.io/platypuschan/vaultwarden-reworked` und `ghcr.io/platypuschan/vaultwarden-reworked-server`. Benötigt `ghcr.io/platypuschan/idp-reworked:0.1.0-rc.4` oder neuer; den IdP zuerst aktualisieren. Keine automatische Migration bestehender Module. Die Pakete sind öffentlich abrufbar; die gemeinsame NS8-Installation ist auf Debian 13 und Rocky 9 geprüft.
 
 Die Verwaltung erfolgt in der NS8-Oberfläche des Moduls (Menü links: **Einstellungen**, **Benutzer**, **Organisationen**, **Diagnose**, **Erweiterte Admin-Seite**, Deutsch und Englisch; [ADR 0009](docs/decisions/0009-native-admin-pages.md)). Die Vaultwarden-Adminseite bleibt als **Erweiterte Admin-Seite** erreichbar. Jeder NS8-Administrator öffnet sie direkt über das Modul im Cluster-Manager. Dafür stellt NS8 ein einmaliges, 60 Sekunden gültiges Ticket aus; Vaultwarden erhält kein NS8-Anmeldetoken. Solange die Modulseite geöffnet ist, verlängert sie die Adminsitzung. Nach Entzug der NS8-Rechte endet die Sitzung spätestens nach zwei Minuten. Normale Servereinstellungen sind speicherbar; die von NS8 verwalteten SSO-Werte bleiben schreibgeschützt.
 
