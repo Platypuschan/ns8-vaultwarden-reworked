@@ -1,3 +1,11 @@
+# 0.2.0 – Stable
+
+Erste stabile Version der 0.2-Reihe. Das Modul entspricht funktional 0.2.0-rc.4; die Änderungen der Release Candidates stehen darunter.
+
+- Vaultwarden 1.38.0 auf Alpine. Gegenüber 0.1.6 entfallen die Anwendungsgeräte (Geräteschnittstelle, Einzelwiderruf).
+- Benötigt `idp-reworked` 0.2.0-rc.1 oder neuer; den IdP zuerst aktualisieren.
+- Bestehende Instanzen behalten ihre Daten.
+
 # 0.2.0-rc.4 – Scan-Gate, libargon2 aus Debian 13, Widerrufsstatus
 
 - Die gebündelte `libargon2.so.1` stammt jetzt aus Debian 13 (glibc ab 2.34) statt Debian 11 und liegt zusammen mit den Debian-Paketangaben im Image, damit der Scanner sie als Paket prüft.
